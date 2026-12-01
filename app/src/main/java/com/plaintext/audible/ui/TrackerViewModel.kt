@@ -196,6 +196,9 @@ class TrackerViewModel(application: Application) : AndroidViewModel(application)
     private val _actionSheetAsin = MutableStateFlow<String?>(null)
     val actionSheetAsin: StateFlow<String?> = _actionSheetAsin.asStateFlow()
 
+    private val _sourceSheetItemId = MutableStateFlow<Long?>(null)
+    val sourceSheetItemId: StateFlow<Long?> = _sourceSheetItemId.asStateFlow()
+
     private val _seriesTimeline = MutableStateFlow<SeriesTimelineState?>(null)
     val seriesTimeline: StateFlow<SeriesTimelineState?> = _seriesTimeline.asStateFlow()
 
@@ -297,6 +300,7 @@ class TrackerViewModel(application: Application) : AndroidViewModel(application)
 
     fun shouldInterceptBack(): Boolean {
         return _seriesTimeline.value != null ||
+            _sourceSheetItemId.value != null ||
             _actionSheetAsin.value != null ||
             _sharedImport.value.activeQuery != null ||
             _localFilterOpen.value ||
@@ -310,6 +314,7 @@ class TrackerViewModel(application: Application) : AndroidViewModel(application)
     fun handleBackPress() {
         when {
             _seriesTimeline.value != null -> _seriesTimeline.value = null
+            _sourceSheetItemId.value != null -> _sourceSheetItemId.value = null
             _actionSheetAsin.value != null -> _actionSheetAsin.value = null
             _sharedImport.value.activeQuery != null -> _sharedImport.value = SharedImportUiState()
             _localFilterOpen.value || _localFilterQuery.value.isNotBlank() -> {
@@ -392,6 +397,14 @@ class TrackerViewModel(application: Application) : AndroidViewModel(application)
 
     fun closeActionSheet() {
         _actionSheetAsin.value = null
+    }
+
+    fun openSourceSheet(itemId: Long) {
+        _sourceSheetItemId.value = itemId
+    }
+
+    fun closeSourceSheet() {
+        _sourceSheetItemId.value = null
     }
 
     fun resolveSharedImport(incomingRaw: String) {
@@ -751,7 +764,8 @@ class TrackerViewModel(application: Application) : AndroidViewModel(application)
         val catalogPrefsChanged = marketplaceChanged ||
             updated.englishOnly != prev.englishOnly ||
             updated.hideAbridged != prev.hideAbridged ||
-            updated.hideDramatized != prev.hideDramatized
+            updated.hideDramatized != prev.hideDramatized ||
+            updated.hideReissues != prev.hideReissues
         if (catalogPrefsChanged) {
             viewModelScope.launch {
                 repo.syncCatalog(forceRefresh = marketplaceChanged)
@@ -816,6 +830,7 @@ class TrackerViewModel(application: Application) : AndroidViewModel(application)
             }
             val statusSuffix = buildString {
                 if (rel.abbAvailable) append(" | ABB")
+                if (rel.isReissue && isFutureOrTba) append(" | RE-ISSUE")
                 if (hasDateShift && isFutureOrTba) append(" | MOVED")
                 if (rel.narratorJustAnnounced && isFutureOrTba) append(" | NAR!")
                 if (isEmpty() && rel.isNewDiscovery && isFutureOrTba) append(" | NEW")

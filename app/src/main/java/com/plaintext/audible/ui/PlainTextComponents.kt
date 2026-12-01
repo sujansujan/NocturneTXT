@@ -7,10 +7,12 @@ import android.provider.Settings
 import android.util.LruCache
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
@@ -957,6 +959,7 @@ fun AsciiTextField(
  * Single-frame ASCII box (`+---[ HEADER ]---+` top border, crisp aligned vertical side rails,
  * and `+----------------+` bottom border) with clean screen-reader semantics.
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun AsciiBox(
     modifier: Modifier = Modifier,
@@ -966,17 +969,27 @@ fun AsciiBox(
     headerColor: Color = LocalPtsPalette.current.purple,
     animateSizeChange: Boolean = false,
     onClick: (() -> Unit)? = null,
+    onLongClick: (() -> Unit)? = null,
     content: @Composable ColumnScope.() -> Unit
 ) {
     val palette = LocalPtsPalette.current
     val density = LocalDensity.current
+    val haptic = LocalHapticFeedback.current
     val animationsEnabled = rememberAnimationsEnabled()
-    val clickableModifier = if (onClick != null) {
-        modifier
+    val clickableModifier = when {
+        onLongClick != null -> modifier
+            .fillMaxWidth()
+            .combinedClickable(
+                onClick = { onClick?.invoke() },
+                onLongClick = {
+                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    onLongClick()
+                }
+            )
+        onClick != null -> modifier
             .fillMaxWidth()
             .clickable(onClick = onClick)
-    } else {
-        modifier.fillMaxWidth()
+        else -> modifier.fillMaxWidth()
     }
 
     BoxWithConstraints(

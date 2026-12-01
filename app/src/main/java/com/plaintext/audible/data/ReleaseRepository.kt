@@ -89,6 +89,7 @@ data class FilterPrefs(
     val englishOnly: Boolean = true,
     val hideAbridged: Boolean = true,
     val hideDramatized: Boolean = false,
+    val hideReissues: Boolean = true,
     val alwaysShowCardActions: Boolean = false,
     val checkAbbDaily: Boolean = true,
     val hideCoverArt: Boolean = false,
@@ -342,6 +343,107 @@ class ReleaseRepository private constructor(context: Context) {
                 }
             }
         }
+
+        data class CatalogReleaseHistory(
+            val releasedGroupKeys: Set<String>,
+            val releasedSeriesSeqsByAsin: Map<String, Set<Int>>,
+            val releasedSeriesSeqsByTitle: Map<String, Set<Int>>,
+            val maxReleasedSeqByAsin: Map<String, Int>,
+            val maxReleasedSeqByTitle: Map<String, Int>
+        )
+
+        /**
+         * Scans all fetched products BEFORE the 30-day cutoff is applied to build a history
+         * of already-released books and per-series high-water marks (e.g., Noobtown #9 out in 2026
+         * prevents a 2027 Harper Voyager re-issue of Noobtown #3 from polluting UPCOMING).
+         */
+        fun buildPastReleaseHistory(
+            products: List<CatalogProduct>,
+            cutoffIso: String,
+            englishOnly: Boolean,
+            hideAbridged: Boolean
+        ): CatalogReleaseHistory {
+            val groupKeys = mutableSetOf<String>()
+            val seqsByAsin = mutableMapOf<String, MutableSet<Int>>()
+            val seqsByTitle = mutableMapOf<String, MutableSet<Int>>()
+            val maxByAsin = mutableMapOf<String, Int>()
+            val maxByTitle = mutableMapOf<String, Int>()
+
+            for (prod in products) {
+                if (prod.releaseDateIso == "TBA" || prod.releaseDateIso >= cutoffIso) continue
+                if (englishOnly && !prod.language.equals("english", ignoreCase = true)) continue
+                if (hideAbridged && prod.formatType.equals("abridged", ignoreCase = true)) continue
+                if (isProductDramatized(prod)) continue
+
+                val gk = computeGroupKey(prod.title, prod.authors.joinToString(", "))
+                if (gk.isNotBlank()) groupKeys += gk
+
+                val seq = prod.seriesSequence
+                if (seq != null && seq >= 1) {
+                    val sAsin = prod.seriesAsin.trim().lowercase(Locale.US)
+                    if (sAsin.isNotBlank()) {
+                        seqsByAsin.getOrPut(sAsin) { mutableSetOf() }.add(seq)
+                        maxByAsin[sAsin] = maxOf(maxByAsin[sAsin] ?: 0, seq)
+                    }
+                    val sTitle = prod.seriesTitle.trim().lowercase(Locale.US)
+                    if (sTitle.isNotBlank()) {
+                        seqsByTitle.getOrPut(sTitle) { mutableSetOf() }.add(seq)
+                        maxByTitle[sTitle] = maxOf(maxByTitle[sTitle] ?: 0, seq)
+                    }
+                }
+            }
+
+            return CatalogReleaseHistory(
+                releasedGroupKeys = groupKeys,
+                releasedSeriesSeqsByAsin = seqsByAsin,
+                releasedSeriesSeqsByTitle = seqsByTitle,
+                maxReleasedSeqByAsin = maxByAsin,
+                maxReleasedSeqByTitle = maxByTitle
+            )
+        }
+
+        /**
+         * Returns true if a future/recent product is a publisher re-issue or repackage of an
+         * already-released audiobook:
+         *  1. Matches an already-released `(title, author)` groupKey, OR
+         *  2. Belongs to a series whose `seriesSequence` already released >30d ago OR is strictly
+         *     lower than the series's highest already-released book number (high-water mark).
+         * Skips suppression for Dramatized/Full-Cast editions when the user has `hideDramatized = false`.
+         */
+        fun isProductReissue(
+            prod: CatalogProduct,
+            history: CatalogReleaseHistory,
+            cutoffIso: String,
+            hideDramatized: Boolean
+        ): Boolean {
+            if (prod.releaseDateIso != "TBA" && prod.releaseDateIso < cutoffIso) return false
+            if (isProductDramatized(prod) && !hideDramatized) return false
+
+            val gk = computeGroupKey(prod.title, prod.authors.joinToString(", "))
+            if (gk.isNotBlank() && gk in history.releasedGroupKeys) {
+                return true
+            }
+
+            val seq = prod.seriesSequence
+            if (seq != null && seq >= 1) {
+                val sAsin = prod.seriesAsin.trim().lowercase(Locale.US)
+                val sTitle = prod.seriesTitle.trim().lowercase(Locale.US)
+
+                val releasedSeqs = history.releasedSeriesSeqsByAsin[sAsin]
+                    ?: history.releasedSeriesSeqsByTitle[sTitle]
+                if (releasedSeqs != null && seq in releasedSeqs) {
+                    return true
+                }
+
+                val maxSeq = history.maxReleasedSeqByAsin[sAsin]
+                    ?: history.maxReleasedSeqByTitle[sTitle]
+                if (maxSeq != null && seq < maxSeq) {
+                    return true
+                }
+            }
+
+            return false
+        }
     }
 
     init {
@@ -358,6 +460,7 @@ class ReleaseRepository private constructor(context: Context) {
         englishOnly = prefs.getBoolean("english_only", true),
         hideAbridged = prefs.getBoolean("hide_abridged", true),
         hideDramatized = prefs.getBoolean("hide_dramatized", false),
+        hideReissues = prefs.getBoolean("hide_reissues", true),
         alwaysShowCardActions = prefs.getBoolean("always_show_card_actions", false),
         checkAbbDaily = prefs.getBoolean("check_abb_daily", true),
         hideCoverArt = prefs.getBoolean("hide_cover_art", false),
@@ -380,6 +483,7 @@ class ReleaseRepository private constructor(context: Context) {
             .putBoolean("english_only", sanitized.englishOnly)
             .putBoolean("hide_abridged", sanitized.hideAbridged)
             .putBoolean("hide_dramatized", sanitized.hideDramatized)
+            .putBoolean("hide_reissues", sanitized.hideReissues)
             .putBoolean("always_show_card_actions", sanitized.alwaysShowCardActions)
             .putBoolean("check_abb_daily", sanitized.checkAbbDaily)
             .putBoolean("hide_cover_art", sanitized.hideCoverArt)
@@ -492,7 +596,8 @@ class ReleaseRepository private constructor(context: Context) {
     private data class EditionGroup(
         var primaryProduct: CatalogProduct,
         val matchedSources: MutableSet<String> = linkedSetOf(),
-        val editionAsins: MutableSet<String> = linkedSetOf()
+        val editionAsins: MutableSet<String> = linkedSetOf(),
+        var isReissue: Boolean = false
     )
 
     private fun mergeDuplicateEditions(existing: CatalogProduct, candidate: CatalogProduct): CatalogProduct {
@@ -833,6 +938,12 @@ class ReleaseRepository private constructor(context: Context) {
         }
 
         val trackedSeriesItems = tracked.filter { it.type == TrackType.SERIES && it.lastReadSequence > 0 }
+        val pastReleaseHistory = buildPastReleaseHistory(
+            products = fetchedPairs.flatMap { it.second },
+            cutoffIso = recentCutoffIso,
+            englishOnly = filterPrefs.englishOnly,
+            hideAbridged = filterPrefs.hideAbridged
+        )
         val groupedEditions = linkedMapOf<String, EditionGroup>()
 
         for ((item, results) in fetchedPairs) {
@@ -893,6 +1004,10 @@ class ReleaseRepository private constructor(context: Context) {
                 if (filterPrefs.hideAbridged && isAbridged) continue
                 if (filterPrefs.hideDramatized && isDramatized) continue
 
+                val isReissue = item.type != TrackType.BOOK &&
+                    isProductReissue(prod, pastReleaseHistory, recentCutoffIso, filterPrefs.hideDramatized)
+                if (filterPrefs.hideReissues && isReissue) continue
+
                 if (prod.asin.lowercase(Locale.US) in dndBooks) continue
                 if (prod.seriesTitle.isNotBlank() && prod.seriesTitle.lowercase(Locale.US) in dndSeries) continue
                 if (prod.seriesAsin.isNotBlank() && prod.seriesAsin.lowercase(Locale.US) in dndSeries) continue
@@ -900,7 +1015,7 @@ class ReleaseRepository private constructor(context: Context) {
                 val groupKey = computeGroupKey(prod.title, prod.authors.joinToString(", "))
                 val existingGroup = groupedEditions[groupKey]
                 if (existingGroup == null) {
-                    val newGroup = EditionGroup(primaryProduct = prod)
+                    val newGroup = EditionGroup(primaryProduct = prod, isReissue = isReissue)
                     newGroup.matchedSources.add(item.type.name)
                     newGroup.editionAsins.add(prod.asin)
                     groupedEditions[groupKey] = newGroup
@@ -908,6 +1023,7 @@ class ReleaseRepository private constructor(context: Context) {
                     existingGroup.primaryProduct = mergeDuplicateEditions(existingGroup.primaryProduct, prod)
                     existingGroup.matchedSources.add(item.type.name)
                     existingGroup.editionAsins.add(prod.asin)
+                    if (isReissue) existingGroup.isReissue = true
                 }
             }
         }
@@ -968,7 +1084,8 @@ class ReleaseRepository private constructor(context: Context) {
                 notifiedAbbAvailable = prev?.notifiedAbbAvailable ?: false,
                 notifiedDateShift = if (didDateShiftNow) false else (prev?.notifiedDateShift ?: false),
                 notifiedNarratorAnnounced = if (didNarratorAnnounceNow) false else (prev?.notifiedNarratorAnnounced ?: false),
-                lastSyncedEpochMs = syncTimestampMs
+                lastSyncedEpochMs = syncTimestampMs,
+                isReissue = group.isReissue
             )
         }
 

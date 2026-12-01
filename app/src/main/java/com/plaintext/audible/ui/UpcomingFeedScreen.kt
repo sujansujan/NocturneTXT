@@ -748,17 +748,8 @@ internal fun ReleaseScorecard(
             }
         }
 
-        Spacer(modifier = Modifier.height(4.dp))
-        AsciiRule(pattern = "- ")
-        Spacer(modifier = Modifier.height(3.dp))
-        AsciiLeaderRow(
-            key = "Runtime",
-            value = card.runtimeFormatted,
-            valueColor = palette.cyan,
-            fontSizeSp = 11
-        )
-
         if (!isExpanded && !alwaysShowCardActions && card.isPastOrToday) {
+            Spacer(modifier = Modifier.height(2.dp))
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.End,
@@ -773,6 +764,15 @@ internal fun ReleaseScorecard(
         }
 
         if (isExpanded) {
+            Spacer(modifier = Modifier.height(4.dp))
+            AsciiRule(pattern = "- ")
+            Spacer(modifier = Modifier.height(3.dp))
+            AsciiLeaderRow(
+                key = "Runtime",
+                value = card.runtimeFormatted,
+                valueColor = palette.cyan,
+                fontSizeSp = 11
+            )
             if (rel.previousReleaseDateIso.isNotBlank() && rel.previousReleaseDateIso != rel.releaseDateIso) {
                 AsciiLeaderRow(
                     key = "Date Moved",

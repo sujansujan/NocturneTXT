@@ -89,4 +89,123 @@ class ReleaseRepositoryLogicTest {
         assertEquals(AudibleMarketplace.JP, AudibleMarketplace.fromCode("JP"))
         assertEquals(AudibleMarketplace.US, AudibleMarketplace.fromCode("UNKNOWN"))
     }
+
+    private fun sampleCatalogProduct(
+        asin: String,
+        title: String,
+        author: String = "Ryan Rimmel",
+        seriesTitle: String = "Noobtown",
+        seriesAsin: String = "B07WX8HP59",
+        seriesSeq: Int? = null,
+        releaseDateIso: String,
+        subtitle: String = "",
+        language: String = "english",
+        formatType: String = "unabridged"
+    ) = CatalogProduct(
+        asin = asin,
+        title = title,
+        subtitle = subtitle,
+        authors = listOf(author),
+        primaryAuthorAsin = "",
+        narrators = listOf("Johnathan McClain"),
+        seriesTitle = seriesTitle,
+        seriesAsin = seriesAsin,
+        seriesSequence = seriesSeq,
+        releaseDateIso = releaseDateIso,
+        language = language,
+        formatType = formatType,
+        contentDeliveryType = "SinglePartBook",
+        contentType = "Product",
+        coverUrl = "",
+        synopsis = "",
+        runtimeMinutes = 700,
+        publisher = "Podium Audio"
+    )
+
+    @Test
+    fun reissueDetection_hidesOldSeriesBookReissueWhenLaterBooksExist() {
+        val cutoff = "2026-11-01"
+        val origBook3 = sampleCatalogProduct(
+            asin = "177424389X",
+            title = "Castle of the Noobs",
+            seriesSeq = 3,
+            releaseDateIso = "2020-05-19"
+        )
+        val book9 = sampleCatalogProduct(
+            asin = "B0GHZN9WWQ",
+            title = "The Noob Returns",
+            seriesSeq = 9,
+            releaseDateIso = "2026-03-17"
+        )
+        val reissueBook3 = sampleCatalogProduct(
+            asin = "B0HGP5MK9K",
+            title = "Castle of the Noobs",
+            seriesSeq = 3,
+            releaseDateIso = "2027-05-25"
+        )
+        val renamedReissueBook2 = sampleCatalogProduct(
+            asin = "B0HGP50002",
+            title = "Village of Noobtown: Collector Edition",
+            seriesSeq = 2,
+            releaseDateIso = "2027-02-01"
+        )
+        val genuineBook10 = sampleCatalogProduct(
+            asin = "B0FUTURE10",
+            title = "Noob Forever",
+            seriesSeq = 10,
+            releaseDateIso = "2027-09-01"
+        )
+        val dramatizedBook3 = sampleCatalogProduct(
+            asin = "B0DRAMAT03",
+            title = "Castle of the Noobs (Dramatized Adaptation)",
+            seriesSeq = 3,
+            releaseDateIso = "2027-06-01"
+        )
+
+        val history = ReleaseRepository.buildPastReleaseHistory(
+            products = listOf(origBook3, book9, reissueBook3, renamedReissueBook2, genuineBook10),
+            cutoffIso = cutoff,
+            englishOnly = true,
+            hideAbridged = true
+        )
+
+        // Exact publisher re-issue of Book #3 -> detected as re-issue
+        assertTrue(ReleaseRepository.isProductReissue(reissueBook3, history, cutoff, hideDramatized = false))
+        // Even if original Book #2 wasn't returned and title changed, seq 2 < maxSeq 9 -> detected as re-issue
+        assertTrue(ReleaseRepository.isProductReissue(renamedReissueBook2, history, cutoff, hideDramatized = false))
+        // Brand-new Book #10 -> NOT a re-issue
+        assertFalse(ReleaseRepository.isProductReissue(genuineBook10, history, cutoff, hideDramatized = false))
+        // Dramatized adaptation when user explicitly allows dramatized -> NOT suppressed as re-issue
+        assertFalse(ReleaseRepository.isProductReissue(dramatizedBook3, history, cutoff, hideDramatized = false))
+    }
+
+    @Test
+    fun reissueDetection_catchesStandaloneDuplicateTitleReissue() {
+        val cutoff = "2026-11-01"
+        val originalStandalone = sampleCatalogProduct(
+            asin = "B0OLD00001",
+            title = "Standalone Classic",
+            seriesTitle = "",
+            seriesAsin = "",
+            seriesSeq = null,
+            releaseDateIso = "2021-01-10"
+        )
+        val futureReissue = sampleCatalogProduct(
+            asin = "B0NEW00001",
+            title = "Standalone Classic: 10th Anniversary Edition",
+            seriesTitle = "",
+            seriesAsin = "",
+            seriesSeq = null,
+            releaseDateIso = "2027-04-01"
+        )
+
+        val history = ReleaseRepository.buildPastReleaseHistory(
+            products = listOf(originalStandalone, futureReissue),
+            cutoffIso = cutoff,
+            englishOnly = true,
+            hideAbridged = true
+        )
+
+        assertTrue(ReleaseRepository.isProductReissue(futureReissue, history, cutoff, hideDramatized = false))
+    }
 }

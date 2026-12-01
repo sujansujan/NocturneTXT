@@ -91,6 +91,11 @@ internal fun SettingsAndBackupView(
                     onToggle = { onUpdatePrefs(prefs.copy(hideDramatized = !prefs.hideDramatized)) }
                 )
                 AsciiToggleRow(
+                    label = "Hide Re-Issues / Re-Releases",
+                    checked = prefs.hideReissues,
+                    onToggle = { onUpdatePrefs(prefs.copy(hideReissues = !prefs.hideReissues)) }
+                )
+                AsciiToggleRow(
                     label = "Always Show Card Actions",
                     checked = prefs.alwaysShowCardActions,
                     onToggle = { onUpdatePrefs(prefs.copy(alwaysShowCardActions = !prefs.alwaysShowCardActions)) }

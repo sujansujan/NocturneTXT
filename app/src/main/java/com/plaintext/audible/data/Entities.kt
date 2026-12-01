@@ -78,7 +78,8 @@ data class ReleaseEntity(
     val notifiedAbbAvailable: Boolean = false,
     val notifiedDateShift: Boolean = false,
     val notifiedNarratorAnnounced: Boolean = false,
-    val lastSyncedEpochMs: Long = 0L
+    val lastSyncedEpochMs: Long = 0L,
+    val isReissue: Boolean = false
 )
 
 @Immutable

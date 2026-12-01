@@ -8,13 +8,11 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import com.plaintext.audible.data.*
-import kotlinx.coroutines.delay
 import java.time.LocalDate
 import java.util.Locale
 
@@ -41,11 +39,8 @@ internal fun TrackedEntitiesView(
     onClearLiveSearch: () -> Unit,
     onAddTracked: (TrackType, String, Int, String, String?) -> Unit,
     onSelectSourceForFilter: (TrackedItemEntity) -> Unit,
-    onOpenSeriesTimeline: (TrackedItemEntity) -> Unit,
-    onEditTracked: (TrackedItemEntity, String, Boolean) -> Unit,
-    onDeleteTracked: (TrackedItemEntity) -> Unit,
+    onOpenSourceMenu: (TrackedItemEntity) -> Unit,
     onUndoDelete: (TrackedItemEntity) -> Unit,
-    onUpdateSeriesSeq: (TrackedItemEntity, Int) -> Unit,
     onOpenAbbQuery: (String) -> Unit
 ) {
     val palette = LocalPtsPalette.current
@@ -53,17 +48,6 @@ internal fun TrackedEntitiesView(
     val keyboardController = LocalSoftwareKeyboardController.current
     val todayIso = remember(today) { today.toString() }
     val localQ = localFilterQuery.trim()
-
-    var editingItemId by remember { mutableStateOf<Long?>(null) }
-    var editDraft by remember { mutableStateOf("") }
-
-    var pendingDeleteId by remember { mutableStateOf<Long?>(null) }
-    LaunchedEffect(pendingDeleteId) {
-        if (pendingDeleteId != null) {
-            delay(3000L)
-            pendingDeleteId = null
-        }
-    }
 
     val searchSpinner = rememberAsciiSpinner(active = liveSearchState.isSearching)
 
@@ -455,166 +439,53 @@ internal fun TrackedEntitiesView(
             }
 
             val headerTint = if (hasUpcoming) palette.green else palette.secondaryText
-            val borderTint = if (editingItemId == item.id) palette.cyan else if (hasUpcoming) typeAccent else palette.comment.copy(alpha = 0.6f)
-            val isConfirmingDelete = pendingDeleteId == item.id
-            val isEditing = editingItemId == item.id
+            val borderTint = if (hasUpcoming) typeAccent else palette.comment.copy(alpha = 0.6f)
 
             AsciiBox(
                 headerLabel = "${item.type.name} | $upcomingBadgeCount UPCOMING",
                 borderColor = borderTint,
                 headerColor = headerTint,
-                animateSizeChange = true,
-                onClick = {
-                    if (!isEditing) onSelectSourceForFilter(item)
-                }
+                onClick = { onSelectSourceForFilter(item) },
+                onLongClick = { onOpenSourceMenu(item) }
             ) {
-                // Row 1: Full-width thumbnail + title/metadata (never squeezed by buttons on narrow or large-font screens)
                 Row(
                     modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    if (!hideCoverArt) {
-                        CoverThumbnail(
-                            coverUrl = item.thumbnailUrl,
-                            sizeDp = StandardThumbnailSize,
-                            fallbackText = fallbackBadge,
-                            borderColor = borderTint
-                        )
-                        Spacer(modifier = Modifier.width(10.dp))
-                    }
-                    Column(modifier = Modifier.weight(1f)) {
-                        MonoText(
-                            text = item.queryValue.uppercase(),
-                            color = if (hasUpcoming) palette.foreground else palette.foreground.copy(alpha = 0.85f),
-                            fontSizeSp = 14,
-                            bold = true
-                        )
-                        if ((item.type == TrackType.SERIES || item.type == TrackType.BOOK) && item.pinnedAuthor.isNotBlank()) {
-                            AsciiFieldRow("AUT", item.pinnedAuthor, palette.foreground)
-                        }
-                        if (item.type == TrackType.SERIES) {
-                            AsciiFieldRow("SEQ", "Last Read #${item.lastReadSequence}", palette.purple)
-                        }
-                    }
-                }
-
-                // Row 2: Dedicated action strip with comfortable touch targets
-                Spacer(modifier = Modifier.height(4.dp))
-                AsciiRule(pattern = "- ")
-                Spacer(modifier = Modifier.height(2.dp))
-                FlowRow(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalArrangement = Arrangement.Center
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        if (item.type == TrackType.SERIES) {
-                            BracketButton(
-                                label = "-1",
-                                color = palette.secondaryText,
-                                onClick = {
-                                    onUpdateSeriesSeq(item, (item.lastReadSequence - 1).coerceAtLeast(0))
-                                }
-                            )
-                            BracketButton(
-                                label = "+1",
-                                color = palette.cyan,
-                                onClick = { onUpdateSeriesSeq(item, item.lastReadSequence + 1) }
-                            )
-                            BracketButton(
-                                label = "BOOKS",
-                                color = palette.purple,
-                                onClick = { onOpenSeriesTimeline(item) }
-                            )
-                        }
-                    }
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        BracketButton(
-                            label = "EDIT",
-                            color = if (isEditing) palette.cyan else palette.secondaryText,
-                            active = isEditing,
-                            onClick = {
-                                if (isEditing) {
-                                    editingItemId = null
-                                } else {
-                                    editingItemId = item.id
-                                    editDraft = item.queryValue
-                                }
-                            }
-                        )
-                        if (isConfirmingDelete) {
-                            AsciiInvertButton(
-                                label = "del?",
-                                active = true,
-                                color = palette.red,
-                                hapticType = HapticFeedbackType.LongPress,
-                                onClick = {
-                                    pendingDeleteId = null
-                                    if (editingItemId == item.id) editingItemId = null
-                                    onDeleteTracked(item)
-                                }
-                            )
-                        } else {
-                            BracketButton(
-                                label = "x",
-                                color = palette.red,
-                                onClick = { pendingDeleteId = item.id }
-                            )
-                        }
-                    }
-                }
-
-                if (isEditing) {
-                    Spacer(modifier = Modifier.height(6.dp))
-                    AsciiRule(pattern = "- ")
-                    Spacer(modifier = Modifier.height(4.dp))
-                    AsciiTextField(
-                        value = editDraft,
-                        onValueChange = { editDraft = it },
-                        placeholder = "Edit ${item.type.name.lowercase()} name...",
-                        imeAction = ImeAction.Done,
-                        onImeAction = {
-                            if (editDraft.isNotBlank()) {
-                                focusManager.clearFocus()
-                                keyboardController?.hide()
-                                editingItemId = null
-                                onEditTracked(item, editDraft, false)
-                            }
-                        }
-                    )
-                    Spacer(modifier = Modifier.height(4.dp))
-                    FlowRow(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        BracketButton(
-                            label = "SAVE",
-                            color = palette.green,
-                            onClick = {
-                                if (editDraft.isNotBlank()) {
-                                    focusManager.clearFocus()
-                                    keyboardController?.hide()
-                                    editingItemId = null
-                                    onEditTracked(item, editDraft, false)
-                                }
+                        if (!hideCoverArt) {
+                            CoverThumbnail(
+                                coverUrl = item.thumbnailUrl,
+                                sizeDp = StandardThumbnailSize,
+                                fallbackText = fallbackBadge,
+                                borderColor = borderTint
+                            )
+                            Spacer(modifier = Modifier.width(10.dp))
+                        }
+                        Column(modifier = Modifier.weight(1f)) {
+                            MonoText(
+                                text = item.queryValue.uppercase(),
+                                color = if (hasUpcoming) palette.foreground else palette.foreground.copy(alpha = 0.85f),
+                                fontSizeSp = 14,
+                                bold = true
+                            )
+                            if ((item.type == TrackType.SERIES || item.type == TrackType.BOOK) && item.pinnedAuthor.isNotBlank()) {
+                                AsciiFieldRow("AUT", item.pinnedAuthor, palette.foreground)
                             }
-                        )
-                        BracketButton(
-                            label = "REFRESH META",
-                            color = palette.cyan,
-                            onClick = {
-                                focusManager.clearFocus()
-                                keyboardController?.hide()
-                                editingItemId = null
-                                onEditTracked(item, editDraft.ifBlank { item.queryValue }, true)
+                            if (item.type == TrackType.SERIES) {
+                                AsciiFieldRow("SEQ", "Last Read #${item.lastReadSequence}", palette.purple)
                             }
-                        )
-                        BracketButton(
-                            label = "CANCEL",
-                            color = palette.secondaryText,
-                            onClick = { editingItemId = null }
-                        )
+                        }
                     }
+                    BracketButton(
+                        label = ":",
+                        color = palette.secondaryText,
+                        onClick = { onOpenSourceMenu(item) }
+                    )
                 }
             }
         }

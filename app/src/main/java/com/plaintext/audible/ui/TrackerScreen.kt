@@ -82,6 +82,7 @@ fun TrackerScreen(
     val recentlyMarkedRead by vm.recentlyMarkedRead.collectAsState()
     val checkingAbbAsins by vm.checkingAbbAsins.collectAsState()
     val actionSheetAsin by vm.actionSheetAsin.collectAsState()
+    val sourceSheetItemId by vm.sourceSheetItemId.collectAsState()
     val seriesTimeline by vm.seriesTimeline.collectAsState()
     val liveSearch by vm.liveSearch.collectAsState()
     val statusTicker by vm.statusTicker.collectAsState()
@@ -143,6 +144,7 @@ fun TrackerScreen(
     }
 
     val shouldInterceptBack = seriesTimeline != null ||
+        sourceSheetItemId != null ||
         actionSheetAsin != null ||
         sharedImport.activeQuery != null ||
         localFilterOpen ||
@@ -356,15 +358,8 @@ fun TrackerScreen(
                                 vm.addTracked(type, q, lastRead, thumb, ext)
                             },
                             onSelectSourceForFilter = { vm.focusOnTrackedSource(it) },
-                            onOpenSeriesTimeline = { vm.openSeriesTimeline(it) },
-                            onEditTracked = { item, newQ, refresh ->
-                                vm.editTracked(item, newQ, refresh)
-                            },
-                            onDeleteTracked = { vm.deleteTracked(it) },
+                            onOpenSourceMenu = { vm.openSourceSheet(it.id) },
                             onUndoDelete = { vm.undoDeleteTracked(it) },
-                            onUpdateSeriesSeq = { item, seq ->
-                                vm.updateSeriesSequence(item, seq)
-                            },
                             onOpenAbbQuery = { rawQuery ->
                                 IntentActions.openAudioBookBayQuery(context, rawQuery, vm::postStatus)
                             }
@@ -466,6 +461,34 @@ fun TrackerScreen(
                     onMuteBook = { vm.muteBook(sheetRelease) },
                     onMuteSeries = { vm.muteSeries(sheetRelease) },
                     onDismiss = { vm.closeActionSheet() }
+                )
+            }
+
+            val sheetSource = remember(sourceSheetItemId, trackedItems) {
+                val targetId = sourceSheetItemId ?: return@remember null
+                trackedItems.firstOrNull { it.id == targetId }
+            }
+            if (sheetSource != null) {
+                val todayIso = remember(today) { today.toString() }
+                val sourceUpcomingCount = remember(sheetSource, releases, readAsins, readGroupKeys, todayIso) {
+                    releases.count { rel ->
+                        !ReleaseRepository.isReleaseRead(rel, readAsins, readGroupKeys) &&
+                            (rel.releaseDateIso == "TBA" || rel.releaseDateIso >= todayIso) &&
+                            ReleaseRepository.releaseMatchesTrackedItem(rel, sheetSource)
+                    }
+                }
+                TrackedSourceActionSheet(
+                    item = sheetSource,
+                    upcomingCount = sourceUpcomingCount,
+                    onFilterUpcoming = { vm.focusOnTrackedSource(sheetSource) },
+                    onOpenSeriesTimeline = { vm.openSeriesTimeline(sheetSource) },
+                    onUpdateSeriesSeq = { seq -> vm.updateSeriesSequence(sheetSource, seq) },
+                    onSaveRename = { newQ, refresh -> vm.editTracked(sheetSource, newQ, refresh) },
+                    onSearchAbb = {
+                        IntentActions.openAudioBookBayQuery(context, sheetSource.queryValue, vm::postStatus)
+                    },
+                    onDeleteSource = { vm.deleteTracked(sheetSource) },
+                    onDismiss = { vm.closeSourceSheet() }
                 )
             }
 

@@ -17,6 +17,7 @@ object BackupManager {
             put("englishOnly", prefs.englishOnly)
             put("hideAbridged", prefs.hideAbridged)
             put("hideDramatized", prefs.hideDramatized)
+            put("hideReissues", prefs.hideReissues)
             put("alwaysShowCardActions", prefs.alwaysShowCardActions)
             put("checkAbbDaily", prefs.checkAbbDaily)
             put("hideCoverArt", prefs.hideCoverArt)
@@ -112,6 +113,7 @@ object BackupManager {
                     englishOnly = p.optBoolean("englishOnly", true),
                     hideAbridged = p.optBoolean("hideAbridged", true),
                     hideDramatized = p.optBoolean("hideDramatized", false),
+                    hideReissues = p.optBoolean("hideReissues", true),
                     alwaysShowCardActions = p.optBoolean("alwaysShowCardActions", false),
                     checkAbbDaily = p.optBoolean("checkAbbDaily", true),
                     hideCoverArt = p.optBoolean("hideCoverArt", false),
