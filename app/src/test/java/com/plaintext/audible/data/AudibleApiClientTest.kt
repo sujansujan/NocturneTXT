@@ -27,6 +27,7 @@ class AudibleApiClientTest {
     @Test
     fun formatCanonicalName_preservesInitialsAndTitleCases() {
         assertEquals("J.K. Rowling", AudibleApiClient.formatCanonicalName("J.K. ROWLING"))
+        assertEquals("J.R.R. Tolkien", AudibleApiClient.formatCanonicalName("j.r.r. tolkien"))
         assertEquals("Brandon Sanderson", AudibleApiClient.formatCanonicalName("brandon sanderson"))
     }
 

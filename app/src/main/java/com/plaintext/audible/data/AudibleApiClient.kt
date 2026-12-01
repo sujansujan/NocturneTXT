@@ -343,10 +343,14 @@ object AudibleApiClient {
     fun formatCanonicalName(raw: String): String {
         val cleaned = cleanContributorName(raw)
         if (cleaned.isBlank()) return raw.trim()
+        val dottedInitialsRegex = Regex("^(?:[A-Za-z]\\.){1,4}[A-Za-z]?$")
         return cleaned.split(" ").joinToString(" ") { word ->
-            if (word.isEmpty()) word
-            else if (word.length <= 3 && word.all { it.isUpperCase() || it == '.' }) word
-            else word.lowercase(Locale.US).replaceFirstChar { ch -> ch.titlecase(Locale.US) }
+            when {
+                word.isEmpty() -> word
+                dottedInitialsRegex.matches(word) -> word.uppercase(Locale.US)
+                word.length <= 3 && word.all { it.isUpperCase() || it == '.' } -> word
+                else -> word.lowercase(Locale.US).replaceFirstChar { ch -> ch.titlecase(Locale.US) }
+            }
         }
     }
 
