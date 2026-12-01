@@ -83,4 +83,68 @@ class AudibleApiClientTest {
         assertEquals(16, h1.length)
         assertTrue(h1.all { it in "0123456789abcdef" })
     }
+
+    @Test
+    fun extractAuthorImageFromAudibleHtml_neverStealsSimilarAuthorCarouselPhoto() {
+        // Real HTML structure from C. Mantis's Audible page (no hero portrait, Zogarth in Similar Authors carousel)
+        val cMantisHtml = """
+            <html><head>
+              <meta property="og:image" content="https://m.media-amazon.com/images/G/01/Audible/en_US/images/Facebook_Placement_v1_OG_Tag.jpg" />
+            </head><body>
+              <adbl-color-splash slot="background" src="https://m.media-amazon.com/images/I/61cvsjneULL._SL240_CATL,225,225_RO112,1,0,0,0,0,0,0,8_.jpg"></adbl-color-splash>
+              <div class="similar-authors">
+                <img class="image-mask js-only-element" src="https://images-na.ssl-images-amazon.com/images/S/amzn-author-media-prod/5h5ku57lfi2ccv6k9ksihfd8s3._SX100_CR0,0,100,100_.jpg" alt="" height="100" width="100" aria-hidden="true" />
+              </div>
+            </body></html>
+        """.trimIndent()
+
+        assertEquals("", AudibleApiClient.extractAuthorImageFromAudibleHtml(cMantisHtml, "C. Mantis"))
+    }
+
+    @Test
+    fun extractAuthorImageFromAudibleHtml_extractsRealHeroPortraitForZogarth() {
+        val zogarthHtml = """
+            <html><head>
+              <meta property="og:image" content="https://images-na.ssl-images-amazon.com/images/S/amzn-author-media-prod/5h5ku57lfi2ccv6k9ksihfd8s3.jpg" />
+            </head><body>
+              <img class="image-mask app-image-position author-image-outline js-only-element" src="https://images-na.ssl-images-amazon.com/images/S/amzn-author-media-prod/5h5ku57lfi2ccv6k9ksihfd8s3.__01_SX120_CR0,0,120,120__.jpg" alt="Zogarth" />
+            </body></html>
+        """.trimIndent()
+
+        assertEquals(
+            "https://images-na.ssl-images-amazon.com/images/S/amzn-author-media-prod/5h5ku57lfi2ccv6k9ksihfd8s3.jpg",
+            AudibleApiClient.extractAuthorImageFromAudibleHtml(zogarthHtml, "Zogarth")
+        )
+    }
+
+    @Test
+    fun authorPortraitValidationAndAssetId_handlesCreativeHeadshotsAndResizedVariants() {
+        assertTrue(
+            AudibleApiClient.isValidAudibleAuthorPortraitUrl(
+                "https://m.media-amazon.com/images/G/01/Audible/en_US/images/creative/Will_Headshot_3.1.23.jpg"
+            )
+        )
+        assertFalse(
+            AudibleApiClient.isValidAudibleAuthorPortraitUrl(
+                "https://m.media-amazon.com/images/G/01/Audible/en_US/images/Facebook_Placement_v1_OG_Tag.jpg"
+            )
+        )
+        assertFalse(
+            AudibleApiClient.isValidAudibleAuthorPortraitUrl(
+                "https://images-na.ssl-images-amazon.com/images/S/amzn-author-media-prod/5h5ku57lfi2ccv6k9ksihfd8s3._SX100_CR0,0,100,100_.jpg"
+            )
+        )
+        assertEquals(
+            "5h5ku57lfi2ccv6k9ksihfd8s3",
+            AudibleApiClient.authorPortraitAssetId(
+                "https://images-na.ssl-images-amazon.com/images/S/amzn-author-media-prod/5h5ku57lfi2ccv6k9ksihfd8s3.__01_SX120_CR0,0,120,120__.jpg"
+            )
+        )
+        assertEquals(
+            "5h5ku57lfi2ccv6k9ksihfd8s3",
+            AudibleApiClient.authorPortraitAssetId(
+                "https://images-na.ssl-images-amazon.com/images/S/amzn-author-media-prod/5h5ku57lfi2ccv6k9ksihfd8s3._SX100_CR0,0,100,100_.jpg"
+            )
+        )
+    }
 }

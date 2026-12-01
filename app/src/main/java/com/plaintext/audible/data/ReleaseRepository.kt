@@ -567,7 +567,7 @@ class ReleaseRepository private constructor(context: Context) {
             return false
         }
 
-        val resolvedThumb = if (skipNetworkPortrait || initialThumbnailUrl.isNotBlank()) {
+        val resolvedThumb = if (skipNetworkPortrait) {
             initialThumbnailUrl
         } else {
             when (type) {
@@ -817,6 +817,13 @@ class ReleaseRepository private constructor(context: Context) {
 
         val assignedThumbnails = tracked.mapNotNull { it.thumbnailUrl.takeIf { u -> u.isNotBlank() } }.toMutableSet()
         val bookCoversSet = fetchedPairs.flatMap { it.second }.mapNotNull { it.coverUrl.takeIf { u -> u.isNotBlank() } }.toSet()
+        val duplicateAuthorPortraitAssets = tracked
+            .filter { it.type == TrackType.AUTHOR && it.thumbnailUrl.isNotBlank() }
+            .mapNotNull { AudibleApiClient.authorPortraitAssetId(it.thumbnailUrl).takeIf { id -> id.isNotBlank() } }
+            .groupingBy { it }
+            .eachCount()
+            .filterValues { it > 1 }
+            .keys
         val effectiveExternalIds = mutableMapOf<Long, String?>()
 
         for ((item, results) in fetchedPairs) {
@@ -896,11 +903,20 @@ class ReleaseRepository private constructor(context: Context) {
             effectiveExternalIds[item.id] = updatedExtId
 
             val matchingCovers = matchingProducts.mapNotNull { it.coverUrl.takeIf { u -> u.isNotBlank() } }
-            val isVerifiedPortrait = item.thumbnailUrl.contains("amzn-author-media", ignoreCase = true) ||
-                item.thumbnailUrl.contains("wikimedia.org", ignoreCase = true)
+            val currentAssetId = AudibleApiClient.authorPortraitAssetId(item.thumbnailUrl)
+            val isCollidingOrInvalidPortrait = item.type == TrackType.AUTHOR && item.thumbnailUrl.isNotBlank() && (
+                !AudibleApiClient.isValidAudibleAuthorPortraitUrl(item.thumbnailUrl) ||
+                    (currentAssetId.isNotBlank() && currentAssetId in duplicateAuthorPortraitAssets)
+                )
+            val isVerifiedPortrait = !isCollidingOrInvalidPortrait && (
+                item.thumbnailUrl.contains("amzn-author-media", ignoreCase = true) ||
+                    item.thumbnailUrl.contains("wikimedia.org", ignoreCase = true) ||
+                    item.thumbnailUrl.contains("/images/creative/", ignoreCase = true)
+                )
 
             val isAuthorThumbMissingOrStale = item.type == TrackType.AUTHOR && (
                 item.thumbnailUrl.isBlank() ||
+                    isCollidingOrInvalidPortrait ||
                     item.thumbnailUrl in bookCoversSet ||
                     (!isVerifiedPortrait && item.thumbnailUrl !in matchingCovers) ||
                     (forceRefresh && !isVerifiedPortrait)
@@ -908,6 +924,9 @@ class ReleaseRepository private constructor(context: Context) {
 
             var updatedThumb = item.thumbnailUrl
             if (item.thumbnailUrl.isBlank() || isAuthorThumbMissingOrStale) {
+                if (isCollidingOrInvalidPortrait) {
+                    AudibleApiClient.evictPortraitCache(canonicalName)
+                }
                 val portrait = when (item.type) {
                     TrackType.AUTHOR -> AudibleApiClient.fetchAudibleAuthorImageUrl(
                         canonicalName,

@@ -592,9 +592,18 @@ object AudibleApiClient {
     fun evictPortraitCache(name: String) {
         val cleaned = cleanContributorName(name).lowercase(Locale.US)
         if (cleaned.isNotBlank()) {
-            personPortraitCache.remove("audible_author_v31:$cleaned")
+            personPortraitCache.remove("audible_author_v32:$cleaned")
             personPortraitCache.remove("narrator:$cleaned")
         }
+    }
+
+    /**
+     * Extracts the underlying Amazon author-media asset token so resized variants
+     * (`abc.jpg`, `abc.__01_SX120...jpg`, `abc._SX100_CR0,0,100,100_.jpg`) compare equal.
+     */
+    fun authorPortraitAssetId(url: String): String {
+        val m = Regex("amzn-author-media[^/]*/([A-Za-z0-9_-]+)", RegexOption.IGNORE_CASE).find(url)
+        return m?.groupValues?.getOrNull(1)?.lowercase(Locale.US).orEmpty()
     }
 
     suspend fun fetchAudibleAuthorImageUrl(
@@ -604,7 +613,7 @@ object AudibleApiClient {
         val cleaned = cleanContributorName(authorName)
         if (cleaned.isBlank()) return@withContext null
 
-        val cacheKey = "audible_author_v31:${cleaned.lowercase(Locale.US)}"
+        val cacheKey = "audible_author_v32:${cleaned.lowercase(Locale.US)}"
         personPortraitCache.get(cacheKey)?.let { cached ->
             if (cached.isNotBlank()) return@withContext cached
         }
@@ -689,7 +698,7 @@ object AudibleApiClient {
             )
             val html = executeGetWithRetry(authorPageUrl, acceptHtml = true)
             if (html != null) {
-                val extracted = extractAuthorImageFromAudibleHtml(html)
+                val extracted = extractAuthorImageFromAudibleHtml(html, cleaned)
                 if (isValidAudibleAuthorPortraitUrl(extracted)) {
                     personPortraitCache.put(cacheKey, extracted)
                     return@withContext extracted
@@ -700,38 +709,65 @@ object AudibleApiClient {
         null
     }
 
-    private fun extractAuthorImageFromAudibleHtml(html: String): String {
-        val amznAuthorMedia = Regex(
-            "https://(?:m\\.media-amazon\\.com|images-na\\.ssl-images-amazon\\.com)/images/S/amzn-author-media[^\"'\\s>]*"
-        ).find(html)?.value.orEmpty()
-        if (amznAuthorMedia.startsWith("https://")) return amznAuthorMedia
-
+    /**
+     * Extracts ONLY the page owner's hero portrait from an Audible author page:
+     *  1. `<meta property="og:image" content="...">` (Audible sets this to the real author portrait
+     *     when present, and to generic `Facebook_Placement_v1_OG_Tag.jpg` when absent).
+     *  2. `<img ... class="... author-image-outline ...">` hero portrait element.
+     *  3. `<img ... alt="<authorName>">` with an `amzn-author-media` src.
+     * Never scrapes unscoped `amzn-author-media` URLs from the "Similar Authors" carousel at the
+     * bottom of the page (`._SX100_CR0,0,100,100_.jpg`), which previously caused authors without a
+     * portrait (e.g. C. Mantis) to inherit a recommended author's photo (e.g. Zogarth).
+     */
+    internal fun extractAuthorImageFromAudibleHtml(html: String, authorName: String = ""): String {
         val ogRegex = Regex("<meta\\s+[^>]*property=[\"']og:image[\"'][^>]*content=[\"']([^\"']+)[\"']", RegexOption.IGNORE_CASE)
         val ogReverseRegex = Regex("<meta\\s+[^>]*content=[\"']([^\"']+)[\"'][^>]*property=[\"']og:image[\"']", RegexOption.IGNORE_CASE)
-        val ogUrl = ogRegex.find(html)?.groupValues?.getOrNull(1)
-            ?: ogReverseRegex.find(html)?.groupValues?.getOrNull(1)
+        val ogUrl = ogRegex.find(html)?.groupValues?.getOrNull(1)?.trim()
+            ?: ogReverseRegex.find(html)?.groupValues?.getOrNull(1)?.trim()
             ?: ""
         if (isValidAudibleAuthorPortraitUrl(ogUrl)) return ogUrl
 
-        val imgRegex = Regex("https://(?:m\\.media-amazon\\.com|images-na\\.ssl-images-amazon\\.com)/images/I/[^\"'\\s>]*_RO\\d+[^\"'\\s>]*\\.(?:jpg|jpeg|png)")
-        for (match in imgRegex.findAll(html)) {
-            val candidate = match.value
-            if (isValidAudibleAuthorPortraitUrl(candidate)) {
-                return candidate
+        val imgTagRegex = Regex("<img\\s+[^>]*>", RegexOption.IGNORE_CASE)
+        val srcAttrRegex = Regex("\\bsrc=[\"']([^\"']+)[\"']", RegexOption.IGNORE_CASE)
+        val altAttrRegex = Regex("\\balt=[\"']([^\"']*)[\"']", RegexOption.IGNORE_CASE)
+
+        var altMatchedCandidate = ""
+        for (tagMatch in imgTagRegex.findAll(html)) {
+            val tag = tagMatch.value
+            val src = srcAttrRegex.find(tag)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+            if (!isValidAudibleAuthorPortraitUrl(src)) continue
+
+            if (tag.contains("author-image-outline", ignoreCase = true)) {
+                return src
+            }
+
+            if (altMatchedCandidate.isBlank() && authorName.isNotBlank() &&
+                src.contains("amzn-author-media", ignoreCase = true)
+            ) {
+                val alt = altAttrRegex.find(tag)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+                if (alt.isNotBlank() && isExactAuthorNameMatch(alt, authorName)) {
+                    altMatchedCandidate = src
+                }
             }
         }
-        return ""
+        return altMatchedCandidate
     }
 
     fun isValidAudibleAuthorPortraitUrl(url: String): Boolean {
         if (!url.startsWith("https://")) return false
         val lower = url.lowercase(Locale.US)
         if (lower.contains("audible_logo") ||
-            lower.contains("g/01/audible") ||
+            lower.contains("facebook_placement") ||
+            lower.contains("og_tag") ||
+            lower.contains("favicon") ||
+            lower.contains("/navigation/") ||
+            lower.contains("signpost/audible") ||
             lower.contains("default_author") ||
             lower.contains("avatar_placeholder") ||
             lower.contains("transparent-pixel") ||
-            lower.contains("sprite")
+            lower.contains("sprite") ||
+            lower.contains("_sx100_cr0,0,100,100_") ||
+            lower.contains("_ro112")
         ) {
             return false
         }

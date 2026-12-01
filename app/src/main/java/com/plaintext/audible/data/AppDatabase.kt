@@ -155,7 +155,7 @@ interface TrackerDao {
         ReadBookEntity::class,
         PinnedReleaseEntity::class
     ],
-    version = 10,
+    version = 11,
     exportSchema = true
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -265,6 +265,19 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_10_11 = object : Migration(10, 11) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                // Purge poisoned "Similar Authors" carousel thumbnails (_SX100_CR0,0,100,100_)
+                // and blurred color-splash backgrounds (_RO112) so next sync resolves cleanly.
+                db.execSQL(
+                    "UPDATE tracked_items SET thumbnailUrl = '' " +
+                        "WHERE type = 'AUTHOR' AND (" +
+                        "thumbnailUrl LIKE '%_SX100_CR0,0,100,100_%' OR " +
+                        "thumbnailUrl LIKE '%_RO112%')"
+                )
+            }
+        }
+
         fun get(context: Context): AppDatabase {
             return INSTANCE ?: synchronized(this) {
                 Room.databaseBuilder(
@@ -281,7 +294,8 @@ abstract class AppDatabase : RoomDatabase() {
                         MIGRATION_6_7,
                         MIGRATION_7_8,
                         MIGRATION_8_9,
-                        MIGRATION_9_10
+                        MIGRATION_9_10,
+                        MIGRATION_10_11
                     )
                     .build()
                     .also { INSTANCE = it }
