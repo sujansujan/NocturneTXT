@@ -48,7 +48,10 @@ jobs:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        run: gradle clean testDebugUnitTest assembleRelease assembleDebug --no-daemon --no-build-cache
+        run: |
+          gradle clean testDebugUnitTest --no-daemon --no-build-cache
+          gradle assembleRelease --no-daemon --no-build-cache
+          gradle assembleDebug --no-daemon --no-build-cache
 
       - name: Verify Release APK Signature
         run: |
