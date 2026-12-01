@@ -11,6 +11,7 @@ data class PtsPalette(
     val surfaceLine: Color,
     val foreground: Color,
     val comment: Color,
+    val secondaryText: Color,
     val cyan: Color,
     val green: Color,
     val orange: Color,
@@ -21,12 +22,15 @@ data class PtsPalette(
 )
 
 // Official Dracula Dark Palette (https://draculatheme.com/spec)
+// secondaryText provides >=4.5:1 AA contrast on #282A36 for readable body/empty-state copy,
+// while comment (#6272A4) stays true to spec for ASCII chrome & borders.
 val DraculaPalette = PtsPalette(
     name = "DRACULA",
     background = Color(0xFF282A36),
     surfaceLine = Color(0xFF44475A),
     foreground = Color(0xFFF8F8F2),
     comment = Color(0xFF6272A4),
+    secondaryText = Color(0xFF8B9AC8),
     cyan = Color(0xFF8BE9FD),
     green = Color(0xFF50FA7B),
     orange = Color(0xFFFFB86C),
@@ -43,6 +47,7 @@ val AlucardPalette = PtsPalette(
     surfaceLine = Color(0xFFCFCFDE),
     foreground = Color(0xFF1F1F1F),
     comment = Color(0xFF6C664B),
+    secondaryText = Color(0xFF57513A),
     cyan = Color(0xFF036A96),
     green = Color(0xFF14710A),
     orange = Color(0xFFA34D14),

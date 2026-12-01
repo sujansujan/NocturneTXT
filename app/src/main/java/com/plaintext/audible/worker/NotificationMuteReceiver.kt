@@ -19,6 +19,7 @@ class NotificationMuteReceiver : BroadcastReceiver() {
         val asin = intent.getStringExtra(EXTRA_ASIN).orEmpty()
         val bookTitle = intent.getStringExtra(EXTRA_BOOK_TITLE).orEmpty()
         val seriesKey = intent.getStringExtra(EXTRA_SERIES_KEY).orEmpty()
+        val seriesAsin = intent.getStringExtra(EXTRA_SERIES_ASIN).orEmpty()
         val magnetUri = intent.getStringExtra(EXTRA_MAGNET_URI).orEmpty()
 
         if (action == ACTION_COPY_MAGNET && magnetUri.startsWith("magnet:")) {
@@ -40,13 +41,16 @@ class NotificationMuteReceiver : BroadcastReceiver() {
         val pendingResult = goAsync()
         CoroutineScope(Dispatchers.IO).launch {
             try {
-                val repo = ReleaseRepository(context)
+                val repo = ReleaseRepository.get(context)
                 when (action) {
+                    ACTION_MARK_READ -> if (asin.isNotBlank()) {
+                        repo.markReleaseReadByAsin(asin)
+                    }
                     ACTION_MUTE_BOOK -> if (asin.isNotBlank()) {
                         repo.muteBook(asin, bookTitle.ifBlank { asin })
                     }
-                    ACTION_MUTE_SERIES -> if (seriesKey.isNotBlank()) {
-                        repo.muteSeries(seriesKey, seriesKey)
+                    ACTION_MUTE_SERIES -> if (seriesKey.isNotBlank() || seriesAsin.isNotBlank()) {
+                        repo.muteSeries(seriesKey, seriesKey.ifBlank { seriesAsin }, seriesAsin)
                     }
                 }
                 if (notifId != -1) {
@@ -63,10 +67,12 @@ class NotificationMuteReceiver : BroadcastReceiver() {
         const val ACTION_MUTE_BOOK = "com.plaintext.audible.ACTION_MUTE_BOOK"
         const val ACTION_MUTE_SERIES = "com.plaintext.audible.ACTION_MUTE_SERIES"
         const val ACTION_COPY_MAGNET = "com.plaintext.audible.ACTION_COPY_MAGNET"
+        const val ACTION_MARK_READ = "com.plaintext.audible.ACTION_MARK_READ"
         const val EXTRA_NOTIFICATION_ID = "extra_notif_id"
         const val EXTRA_ASIN = "extra_asin"
         const val EXTRA_BOOK_TITLE = "extra_book_title"
         const val EXTRA_SERIES_KEY = "extra_series_key"
+        const val EXTRA_SERIES_ASIN = "extra_series_asin"
         const val EXTRA_MAGNET_URI = "extra_magnet_uri"
     }
 }

@@ -38,16 +38,27 @@ jobs:
         run: |
           if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
             mkdir -p "$HOME/.android"
-            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$HOME/.android/debug.keystore"
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/release.keystore"
+            cp "$RUNNER_TEMP/release.keystore" "$HOME/.android/debug.keystore"
+            echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/release.keystore" >> "$GITHUB_ENV"
           fi
 
-      - name: Build Optimized Release and Debug APK
-        run: gradle clean assembleRelease assembleDebug --no-daemon --no-build-cache
+      - name: Run Unit Tests & Build Signed APKs
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: gradle clean testDebugUnitTest assembleRelease assembleDebug --no-daemon --no-build-cache
+
+      - name: Verify Release APK Signature
+        run: |
+          APKSIGNER="$ANDROID_HOME/build-tools/34.0.0/apksigner"
+          "$APKSIGNER" verify --print-certs app/build/outputs/apk/release/app-release.apk
 
       - name: Upload Optimized APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: nocturnetxt-v3.2-apk
+          name: nocturnetxt-v3.2.1-apk
           overwrite: true
           path: |
             app/build/outputs/apk/release/app-release.apk

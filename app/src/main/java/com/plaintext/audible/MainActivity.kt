@@ -54,6 +54,50 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private val exportReadMdLauncher = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("text/markdown")
+    ) { uri ->
+        if (uri != null) {
+            lifecycleScope.launch {
+                val result = runCatching {
+                    withContext(Dispatchers.IO) {
+                        val md = repo.exportReadLogMarkdown()
+                        contentResolver.openOutputStream(uri)?.use { out ->
+                            out.write(md.toByteArray(Charsets.UTF_8))
+                        } ?: error("Unable to open destination file")
+                    }
+                }
+                externalStatusBanner = if (result.isSuccess) {
+                    "OK: READ LOG EXPORTED (.MD)" to false
+                } else {
+                    "WARN: READ LOG EXPORT FAILED" to true
+                }
+            }
+        }
+    }
+
+    private val exportReadCsvLauncher = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("text/csv")
+    ) { uri ->
+        if (uri != null) {
+            lifecycleScope.launch {
+                val result = runCatching {
+                    withContext(Dispatchers.IO) {
+                        val csv = repo.exportReadLogCsv()
+                        contentResolver.openOutputStream(uri)?.use { out ->
+                            out.write(csv.toByteArray(Charsets.UTF_8))
+                        } ?: error("Unable to open destination file")
+                    }
+                }
+                externalStatusBanner = if (result.isSuccess) {
+                    "OK: READ LOG EXPORTED (.CSV)" to false
+                } else {
+                    "WARN: READ LOG EXPORT FAILED" to true
+                }
+            }
+        }
+    }
+
     private val importLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri ->
@@ -67,9 +111,10 @@ class MainActivity : ComponentActivity() {
                         BackupManager.importJson(repo, raw)
                         val importedPrefs = repo.getPrefs()
                         ReleaseCheckWorker.scheduleDailyCheck(
-                            this@MainActivity,
-                            importedPrefs.notifyHour,
-                            importedPrefs.notifyMinute
+                            context = this@MainActivity,
+                            targetHour = importedPrefs.notifyHour,
+                            targetMinute = importedPrefs.notifyMinute,
+                            replaceExisting = true
                         )
                         repo.syncCatalog(forceRefresh = false)
                     }
@@ -86,7 +131,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
-        repo = ReleaseRepository(applicationContext)
+        repo = ReleaseRepository.get(applicationContext)
 
         extractSharedTextFromIntent(intent)?.let { sharedImportPayload = it }
 
@@ -101,18 +146,24 @@ class MainActivity : ComponentActivity() {
         }
 
         val prefs = repo.getPrefs()
-        ReleaseCheckWorker.scheduleDailyCheck(this, prefs.notifyHour, prefs.notifyMinute)
+        ReleaseCheckWorker.scheduleDailyCheck(
+            context = this,
+            targetHour = prefs.notifyHour,
+            targetMinute = prefs.notifyMinute,
+            replaceExisting = false
+        )
 
         setContent {
             TrackerScreen(
-                repo = repo,
                 sharedImportText = sharedImportPayload,
                 onConsumeSharedImport = { sharedImportPayload = null },
                 externalStatusMessage = externalStatusBanner?.first,
                 externalStatusIsWarn = externalStatusBanner?.second ?: false,
                 onConsumeExternalStatus = { externalStatusBanner = null },
                 onExportBackup = { exportLauncher.launch("nocturnetxt-backup.json") },
-                onImportBackup = { importLauncher.launch(arrayOf("application/json", "*/*")) }
+                onImportBackup = { importLauncher.launch(arrayOf("application/json", "*/*")) },
+                onExportReadMarkdown = { exportReadMdLauncher.launch("nocturnetxt-read-log.md") },
+                onExportReadCsv = { exportReadCsvLauncher.launch("nocturnetxt-read-log.csv") }
             )
         }
     }

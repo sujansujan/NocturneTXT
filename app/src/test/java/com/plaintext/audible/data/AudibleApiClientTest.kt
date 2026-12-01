@@ -1,0 +1,85 @@
+package com.plaintext.audible.data
+
+import org.junit.Assert.*
+import org.junit.Test
+import java.time.LocalDate
+
+class AudibleApiClientTest {
+
+    @Test
+    fun exactAuthorNameMatch_handlesPunctuationAndInitials() {
+        assertTrue(AudibleApiClient.isExactAuthorNameMatch("C. Mantis", "C Mantis"))
+        assertTrue(AudibleApiClient.isExactAuthorNameMatch("J.R.R. Tolkien", "J R R Tolkien"))
+        assertTrue(AudibleApiClient.isExactAuthorNameMatch("Will Wight - author", "Will Wight"))
+        assertFalse(AudibleApiClient.isExactAuthorNameMatch("Mantis", "C. Mantis"))
+        assertFalse(AudibleApiClient.isExactAuthorNameMatch("C. M. Mantis", "C. Mantis"))
+        assertFalse(AudibleApiClient.isExactAuthorNameMatch("", "Will Wight"))
+    }
+
+    @Test
+    fun cleanContributorName_stripsRolesAndSuffixes() {
+        assertEquals("Travis Baldree", AudibleApiClient.cleanContributorName("Travis Baldree - narrator"))
+        assertEquals("Jane Doe", AudibleApiClient.cleanContributorName("Jane Doe (translator)"))
+        assertTrue(AudibleApiClient.isSecondaryContributorRole("Jane Doe - translator"))
+        assertFalse(AudibleApiClient.isSecondaryContributorRole("Brandon Sanderson"))
+    }
+
+    @Test
+    fun formatCanonicalName_preservesInitialsAndTitleCases() {
+        assertEquals("J.K. Rowling", AudibleApiClient.formatCanonicalName("J.K. ROWLING"))
+        assertEquals("Brandon Sanderson", AudibleApiClient.formatCanonicalName("brandon sanderson"))
+    }
+
+    @Test
+    fun extractSharedAsinOrQuery_parsesAudibleLinksAndRawAsins() {
+        val (asin1, slug1) = AudibleApiClient.extractSharedAsinOrQuery(
+            "https://www.audible.com/pd/Waybound-Audiobook/B0C34X1234?source_code=TEST"
+        )
+        assertEquals("B0C34X1234", asin1)
+        assertEquals("Waybound", slug1)
+
+        val (asin2, _) = AudibleApiClient.extractSharedAsinOrQuery(
+            "Check out this book on Audible: B09XYZ1234"
+        )
+        assertEquals("B09XYZ1234", asin2)
+
+        val (asin3, query3) = AudibleApiClient.extractSharedAsinOrQuery("Dungeon Crawler Carl")
+        assertNull(asin3)
+        assertEquals("Dungeon Crawler Carl", query3)
+    }
+
+    @Test
+    fun extractAuthorVerificationTokens_extractsSurnamesAndIgnoresFullCast() {
+        val tokens = AudibleApiClient.extractAuthorVerificationTokens("Matt Dinniman, Full Cast, Unknown Author")
+        assertEquals(listOf("dinniman"), tokens)
+    }
+
+    @Test
+    fun parseAbbPostedDate_parsesStandardAndFullMonthNames() {
+        assertEquals(
+            LocalDate.of(2026, 11, 24),
+            AudibleApiClient.parseAbbPostedDate("Category: Sci-Fi Posted: 24 Nov 2026 Format: M4B")
+        )
+        assertEquals(
+            LocalDate.of(2026, 3, 5),
+            AudibleApiClient.parseAbbPostedDate("Posted: 5 March 2026")
+        )
+        assertNull(AudibleApiClient.parseAbbPostedDate("No date present here"))
+    }
+
+    @Test
+    fun normalizeMirrorBaseUrl_normalizesAndRejectsEmpty() {
+        assertEquals("https://audiobookbay.is", AudibleApiClient.normalizeMirrorBaseUrl("audiobookbay.is/"))
+        assertEquals("https://custom.abb.mirror", AudibleApiClient.normalizeMirrorBaseUrl("https://custom.abb.mirror/path"))
+        assertEquals("", AudibleApiClient.normalizeMirrorBaseUrl("   "))
+    }
+
+    @Test
+    fun cacheKeyHash_isDeterministic16CharHex() {
+        val h1 = AudibleApiClient.cacheKeyHash("https://api.audible.com/1.0/catalog/products?author=Will")
+        val h2 = AudibleApiClient.cacheKeyHash("https://api.audible.com/1.0/catalog/products?author=Will")
+        assertEquals(h1, h2)
+        assertEquals(16, h1.length)
+        assertTrue(h1.all { it in "0123456789abcdef" })
+    }
+}

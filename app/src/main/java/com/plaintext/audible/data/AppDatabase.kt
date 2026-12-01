@@ -28,6 +28,9 @@ interface TrackerDao {
     @Query("DELETE FROM tracked_items WHERE id = :id")
     suspend fun deleteTrackedItemById(id: Long)
 
+    @Query("DELETE FROM tracked_items")
+    suspend fun clearAllTrackedItems()
+
     @Query("UPDATE tracked_items SET lastReadSequence = :seq WHERE id = :id")
     suspend fun updateSeriesReadSequence(id: Long, seq: Int)
 
@@ -49,38 +52,47 @@ interface TrackerDao {
     @Delete
     suspend fun deleteDndRule(rule: DndRuleEntity)
 
+    @Query("DELETE FROM dnd_rules")
+    suspend fun clearAllDndRules()
+
     @Query("SELECT * FROM releases ORDER BY releaseDateIso ASC, title ASC")
     fun observeReleases(): Flow<List<ReleaseEntity>>
 
     @Query("SELECT * FROM releases")
     suspend fun getAllReleases(): List<ReleaseEntity>
 
+    @Query("SELECT * FROM releases WHERE LOWER(asin) = LOWER(:asin) LIMIT 1")
+    suspend fun findReleaseByAsin(asin: String): ReleaseEntity?
+
     @Query("DELETE FROM releases")
     suspend fun clearAllReleases()
 
-    @Query("DELETE FROM releases WHERE asin NOT IN (:validAsins)")
-    suspend fun deleteReleasesNotIn(validAsins: List<String>)
+    @Query("DELETE FROM releases WHERE lastSyncedEpochMs < :syncTimestampMs")
+    suspend fun deleteReleasesSyncedBefore(syncTimestampMs: Long)
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertReleases(releases: List<ReleaseEntity>)
 
     @Transaction
-    suspend fun replaceSyncedReleases(releases: List<ReleaseEntity>) {
+    suspend fun replaceSyncedReleases(releases: List<ReleaseEntity>, syncTimestampMs: Long) {
         if (releases.isEmpty()) {
             clearAllReleases()
         } else {
             upsertReleases(releases)
-            deleteReleasesNotIn(releases.map { it.asin })
+            deleteReleasesSyncedBefore(syncTimestampMs)
         }
     }
 
-    @Query("DELETE FROM releases WHERE asin = :asin")
+    @Query("DELETE FROM releases WHERE LOWER(asin) = LOWER(:asin)")
     suspend fun deleteReleaseByAsin(asin: String)
 
-    @Query("DELETE FROM releases WHERE LOWER(seriesTitle) = LOWER(:seriesKey) OR seriesAsin = :seriesKey")
+    @Query("DELETE FROM releases WHERE LOWER(seriesTitle) = LOWER(:seriesKey) OR LOWER(seriesAsin) = LOWER(:seriesKey)")
     suspend fun deleteReleasesBySeries(seriesKey: String)
 
-    @Query("UPDATE releases SET isNewDiscovery = 0, narratorJustAnnounced = 0 WHERE isNewDiscovery = 1 OR narratorJustAnnounced = 1")
+    @Query(
+        "UPDATE releases SET isNewDiscovery = 0, narratorJustAnnounced = 0, previousReleaseDateIso = '' " +
+            "WHERE isNewDiscovery = 1 OR narratorJustAnnounced = 1 OR previousReleaseDateIso != ''"
+    )
     suspend fun clearNewDiscoveryFlags()
 
     @Query("UPDATE releases SET notifiedSevenDay = :sevenDay, notifiedReleaseDay = :releaseDay WHERE asin = :asin")
@@ -113,6 +125,9 @@ interface TrackerDao {
     @Query("DELETE FROM read_books WHERE groupKey = :groupKey AND groupKey != ''")
     suspend fun deleteReadBookByGroupKey(groupKey: String)
 
+    @Query("DELETE FROM read_books")
+    suspend fun clearAllReadBooks()
+
     @Query("SELECT * FROM pinned_releases ORDER BY createdAt DESC")
     fun observePinnedReleases(): Flow<List<PinnedReleaseEntity>>
 
@@ -127,6 +142,9 @@ interface TrackerDao {
 
     @Query("DELETE FROM pinned_releases WHERE groupKey = :groupKey AND groupKey != ''")
     suspend fun deletePinnedReleaseByGroupKey(groupKey: String)
+
+    @Query("DELETE FROM pinned_releases")
+    suspend fun clearAllPinnedReleases()
 }
 
 @Database(
@@ -137,8 +155,8 @@ interface TrackerDao {
         ReadBookEntity::class,
         PinnedReleaseEntity::class
     ],
-    version = 8,
-    exportSchema = false
+    version = 9,
+    exportSchema = true
 )
 abstract class AppDatabase : RoomDatabase() {
     abstract fun dao(): TrackerDao
@@ -194,7 +212,6 @@ abstract class AppDatabase : RoomDatabase() {
 
         private val MIGRATION_6_7 = object : Migration(6, 7) {
             override fun migrate(db: SupportSQLiteDatabase) {
-                // Reset any false-positive ABB matches from v2.7/v2.8 so they are re-verified with strict author + Posted date rules
                 db.execSQL(
                     "UPDATE releases SET abbAvailable = 0, abbPostUrl = '', abbMagnetUri = '', notifiedAbbAvailable = 0"
                 )
@@ -236,6 +253,12 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_8_9 = object : Migration(8, 9) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE releases ADD COLUMN lastSyncedEpochMs INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+
         fun get(context: Context): AppDatabase {
             return INSTANCE ?: synchronized(this) {
                 Room.databaseBuilder(
@@ -250,9 +273,9 @@ abstract class AppDatabase : RoomDatabase() {
                         MIGRATION_4_5,
                         MIGRATION_5_6,
                         MIGRATION_6_7,
-                        MIGRATION_7_8
+                        MIGRATION_7_8,
+                        MIGRATION_8_9
                     )
-                    .fallbackToDestructiveMigration()
                     .build()
                     .also { INSTANCE = it }
             }

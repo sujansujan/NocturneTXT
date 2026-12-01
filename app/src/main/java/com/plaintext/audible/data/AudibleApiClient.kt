@@ -75,6 +75,11 @@ data class CacheStats(
         }
 }
 
+class SyncMetricsCollector {
+    val networkErrorCount = AtomicInteger(0)
+    val usedStaleCacheCount = AtomicInteger(0)
+}
+
 object AudibleApiClient {
     private const val RESPONSE_GROUPS =
         "contributors,product_attrs,product_desc,product_extended_attrs,series,relationships,media"
@@ -82,10 +87,56 @@ object AudibleApiClient {
     private const val DISK_CACHE_TTL_MS = 12L * 60L * 60L * 1000L
     private const val PRUNE_MAX_AGE_MS = 30L * 24L * 60L * 60L * 1000L
     private const val PRUNE_MAX_BYTES = 15L * 1024L * 1024L
+    private const val CACHE_DIR_PREFIX = "audible_catalog_json"
     private const val CACHE_DIR_NAME = "audible_catalog_json_v26"
 
     @Volatile
     var activeMarketplace: AudibleMarketplace = AudibleMarketplace.US
+
+    private val ABB_MIRRORS = listOf(
+        "https://audiobookbay.lu",
+        "https://audiobookbay.is",
+        "https://audiobookbay.fi",
+        "https://theaudiobookbay.se"
+    )
+
+    @Volatile
+    var customAbbMirror: String = ""
+
+    @Volatile
+    var lastWorkingAbbMirror: String = ABB_MIRRORS.first()
+
+    fun normalizeMirrorBaseUrl(raw: String): String {
+        val trimmed = raw.trim().trimEnd('/')
+        if (trimmed.isBlank()) return ""
+        val withScheme = if (trimmed.startsWith("http://", ignoreCase = true) ||
+            trimmed.startsWith("https://", ignoreCase = true)
+        ) {
+            trimmed
+        } else {
+            "https://$trimmed"
+        }
+        return runCatching {
+            val u = URL(withScheme)
+            if (u.host.isNullOrBlank()) "" else "${u.protocol}://${u.host}${if (u.port > 0) ":${u.port}" else ""}"
+        }.getOrDefault("")
+    }
+
+    fun activeAbbMirrors(): List<String> {
+        val ordered = linkedSetOf<String>()
+        val custom = normalizeMirrorBaseUrl(customAbbMirror)
+        if (custom.isNotBlank()) ordered.add(custom)
+        val lastGood = normalizeMirrorBaseUrl(lastWorkingAbbMirror)
+        if (lastGood.isNotBlank()) ordered.add(lastGood)
+        ordered.addAll(ABB_MIRRORS)
+        return ordered.toList()
+    }
+
+    fun resolveAbbSearchUrl(query: String): String {
+        val base = activeAbbMirrors().firstOrNull() ?: ABB_MIRRORS.first()
+        val encoded = URLEncoder.encode(query.trim().lowercase(Locale.US), "UTF-8")
+        return "$base/?s=$encoded&cat=undefined%2Cundefined"
+    }
 
     private fun catalogBaseUrl(marketplace: AudibleMarketplace = activeMarketplace): String =
         "https://api.${marketplace.domain}/1.0/catalog/products"
@@ -107,13 +158,6 @@ object AudibleApiClient {
         }.getOrElse { input.hashCode().toUInt().toString(16) }
     }
 
-    private val ABB_MIRRORS = listOf(
-        "https://audiobookbay.lu",
-        "https://audiobookbay.is",
-        "https://audiobookbay.fi",
-        "https://theaudiobookbay.se"
-    )
-
     private val STOP_WORDS = setOf(
         "the", "and", "with", "for", "from", "into", "that", "this", "who", "what",
         "when", "where", "why", "how", "book", "volume", "vol", "part", "series", "novel", "audiobook"
@@ -124,11 +168,8 @@ object AudibleApiClient {
         .appendPattern("d MMM yyyy")
         .toFormatter(Locale.US)
 
-    private val memoryCache = object : LruCache<String, List<CatalogProduct>>(140) {}
-    private val personPortraitCache = object : LruCache<String, String>(160) {}
-
-    val syncNetworkErrorCount = AtomicInteger(0)
-    val syncUsedStaleCacheCount = AtomicInteger(0)
+    private val memoryCache by lazy { object : LruCache<String, List<CatalogProduct>>(140) {} }
+    private val personPortraitCache by lazy { object : LruCache<String, String>(160) {} }
 
     private val roleSuffixRegex = Regex(
         "(\\s*[-–—,/]\\s*(translator|translated by|editor|edited by|foreword|foreword by|afterword|introduction|adapter|adapted by|illustrator|compiler|narrator|author|contributor))+\\s*$",
@@ -162,8 +203,21 @@ object AudibleApiClient {
         rootCacheDir = baseCacheDir
         diskCacheDir = File(baseCacheDir, CACHE_DIR_NAME).apply { mkdirs() }
         runCatching {
-            listOf("audible_catalog_json", "audible_catalog_json_v19", "audible_catalog_json_v24").forEach { oldName ->
-                File(baseCacheDir, oldName).listFiles()?.forEach { it.delete() }
+            baseCacheDir.listFiles()?.forEach { f ->
+                if (f.isDirectory && f.name.startsWith(CACHE_DIR_PREFIX) && f.name != CACHE_DIR_NAME) {
+                    f.deleteRecursively()
+                }
+            }
+        }
+    }
+
+    private fun writeTextAtomic(targetFile: File, content: String) {
+        runCatching {
+            val tmp = File(targetFile.parentFile, "${targetFile.name}.${System.nanoTime()}.tmp")
+            tmp.writeText(content, Charsets.UTF_8)
+            if (!tmp.renameTo(targetFile)) {
+                targetFile.writeText(content, Charsets.UTF_8)
+                tmp.delete()
             }
         }
     }
@@ -252,7 +306,7 @@ object AudibleApiClient {
         for (folder in folders) {
             folder.listFiles()?.forEach { f ->
                 if (f.isFile) {
-                    if (now - f.lastModified() > PRUNE_MAX_AGE_MS) {
+                    if (f.name.endsWith(".tmp") || now - f.lastModified() > PRUNE_MAX_AGE_MS) {
                         runCatching { f.delete() }
                     } else {
                         survivingFiles += f
@@ -346,19 +400,30 @@ object AudibleApiClient {
             .split(Regex("[^a-z0-9]+"))
             .filter { it.length >= 3 && it !in STOP_WORDS && !it.all { ch -> ch.isDigit() } }
 
+        val cleanSeries = seriesTitle
+            .replace(Regex("\\(.*?\\)"), "")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        val significantSeriesWords = cleanSeries.lowercase(Locale.US)
+            .split(Regex("[^a-z0-9]+"))
+            .filter { it.length >= 3 && it !in STOP_WORDS && !it.all { ch -> ch.isDigit() } }
+
         val authorTokens = extractAuthorVerificationTokens(allAuthors)
         val primaryAuthorFirst = allAuthors.split(",").firstOrNull()?.trim().orEmpty()
         val primaryAuthorSurname = authorTokens.firstOrNull().orEmpty()
 
         val candidateQueries = linkedSetOf<String>()
-        if (significantTitleWords.size <= 1 && primaryAuthorSurname.isNotBlank()) {
+        if (primaryAuthorSurname.isNotBlank()) {
             candidateQueries.add("${coreTitle.lowercase(Locale.US)} $primaryAuthorSurname")
-            candidateQueries.add(coreTitle.lowercase(Locale.US))
-        } else {
-            if (primaryAuthorSurname.isNotBlank()) {
-                candidateQueries.add("${coreTitle.lowercase(Locale.US)} $primaryAuthorSurname")
+        }
+        candidateQueries.add(coreTitle.lowercase(Locale.US))
+        if (cleanSeries.isNotBlank() && seriesSequence != null) {
+            val seriesQ = if (primaryAuthorSurname.isNotBlank()) {
+                "${cleanSeries.lowercase(Locale.US)} $seriesSequence $primaryAuthorSurname"
+            } else {
+                "${cleanSeries.lowercase(Locale.US)} $seriesSequence"
             }
-            candidateQueries.add(coreTitle.lowercase(Locale.US))
+            candidateQueries.add(seriesQ)
         }
 
         val h2LinkRegex = Regex(
@@ -375,7 +440,7 @@ object AudibleApiClient {
         )
         val fallbackHashRegex = Regex("\\b([a-fA-F0-9]{40})\\b")
 
-        for (mirror in ABB_MIRRORS) {
+        for (mirror in activeAbbMirrors()) {
             var mirrorServedValidAbbPage = false
             for (qRaw in candidateQueries) {
                 val encodedQ = URLEncoder.encode(qRaw, "UTF-8")
@@ -387,9 +452,10 @@ object AudibleApiClient {
                 ) ?: continue
 
                 if (searchHtml.contains("postTitle", ignoreCase = true) ||
-                    searchHtml.contains("audiobookbay", ignoreCase = true) && searchHtml.contains("id=\"content\"", ignoreCase = true)
+                    (searchHtml.contains("audiobookbay", ignoreCase = true) && searchHtml.contains("id=\"content\"", ignoreCase = true))
                 ) {
                     mirrorServedValidAbbPage = true
+                    lastWorkingAbbMirror = mirror
                 }
 
                 val linkMatches = h2LinkRegex.findAll(searchHtml).toList().ifEmpty {
@@ -424,6 +490,15 @@ object AudibleApiClient {
                         Regex("\\b(?:$num|$padded)\\b").containsMatchIn(linkTitle)
                     }
 
+                    val seriesAndSeqMatch = significantSeriesWords.isNotEmpty() && seriesSequence != null &&
+                        significantSeriesWords.all { w ->
+                            Regex("\\b${Regex.escape(w)}\\b").containsMatchIn(linkTitle)
+                        } && run {
+                            val seqStr = seriesSequence.toString()
+                            val padded = seqStr.padStart(2, '0')
+                            Regex("\\b(?:book\\s+|vol(?:ume)?\\s+|#)?(?:$seqStr|$padded)\\b").containsMatchIn(linkTitle)
+                        }
+
                     val authorMatches = authorTokens.isNotEmpty() && authorTokens.any { authTok ->
                         val boundary = Regex("\\b${Regex.escape(authTok)}\\b")
                         boundary.containsMatchIn(linkTitle) || boundary.containsMatchIn(postContextLower)
@@ -434,7 +509,7 @@ object AudibleApiClient {
                         continue
                     }
 
-                    if (wordsMatch && numbersMatch && authorMatches) {
+                    if (((wordsMatch && numbersMatch) || seriesAndSeqMatch) && authorMatches) {
                         val fullPostUrl = when {
                             rawHref.startsWith("http") -> rawHref
                             rawHref.startsWith("/") -> "$mirror$rawHref"
@@ -463,6 +538,7 @@ object AudibleApiClient {
                             }
                         }
 
+                        lastWorkingAbbMirror = mirror
                         return@withContext AbbMatchResult(
                             available = true,
                             postUrl = fullPostUrl,
@@ -500,14 +576,10 @@ object AudibleApiClient {
         personPortraitCache.evictAll()
         val base = rootCacheDir
         if (base != null) {
-            listOf(
-                File(base, CACHE_DIR_NAME),
-                File(base, "audible_catalog_json"),
-                File(base, "audible_catalog_json_v19"),
-                File(base, "audible_catalog_json_v24"),
-                File(base, "covers")
-            ).forEach { folder ->
-                folder.listFiles()?.forEach { f -> runCatching { f.delete() } }
+            base.listFiles()?.forEach { folder ->
+                if (folder.isDirectory && (folder.name.startsWith(CACHE_DIR_PREFIX) || folder.name == "covers")) {
+                    folder.listFiles()?.forEach { f -> runCatching { f.delete() } }
+                }
             }
         }
         CacheStats(0, 0L)
@@ -521,11 +593,6 @@ object AudibleApiClient {
         }
     }
 
-    /**
-     * Fetches the verified author portrait URL from Audnexus or Audible's author page.
-     * Strictly verifies that the returned author `name` matches `authorName` (punctuation-normalized)
-     * so fuzzy search hits never attach another author's photo or book cover (fixes C. Mantis).
-     */
     suspend fun fetchAudibleAuthorImageUrl(
         authorName: String,
         knownAuthorAsin: String? = null
@@ -691,6 +758,72 @@ object AudibleApiClient {
         thumbUrl.ifBlank { null }
     }
 
+    /**
+     * Fetches the full catalog timeline for a series (including backlist books beyond 30 days)
+     * for the Series Reading-Order Drawer.
+     */
+    suspend fun fetchSeriesCatalog(
+        seriesTitle: String,
+        author: String? = null,
+        seriesAsin: String? = null,
+        englishOnly: Boolean = true,
+        hideAbridged: Boolean = true,
+        hideDramatized: Boolean = false
+    ): List<CatalogProduct> = withContext(Dispatchers.IO) {
+        val raw = searchCatalog(
+            author = author?.takeIf { it.isNotBlank() },
+            titleOrSeries = seriesTitle,
+            numResults = 50,
+            maxPages = 3,
+            forceRefresh = false,
+            stopAtRecentCutoff = false
+        )
+        val qNorm = seriesTitle.trim()
+        val pAsin = seriesAsin?.trim().orEmpty()
+        val pAuthor = author?.trim().orEmpty()
+
+        val filtered = raw.filter { prod ->
+            val asinExactMatch = pAsin.isNotBlank() &&
+                prod.seriesAsin.isNotBlank() &&
+                prod.seriesAsin.equals(pAsin, ignoreCase = true)
+            val titleMatch = prod.seriesTitle.isNotBlank() && (
+                prod.seriesTitle.equals(qNorm, ignoreCase = true) ||
+                    prod.seriesTitle.equals("$qNorm Series", ignoreCase = true) ||
+                    prod.seriesTitle.equals("The $qNorm Series", ignoreCase = true) ||
+                    (pAsin.isBlank() && prod.seriesTitle.contains(qNorm, ignoreCase = true))
+                )
+            val authorMatch = pAuthor.isBlank() || prod.authors.any { a ->
+                ReleaseRepository.matchesPersonNameExactOrWordBoundary(a, pAuthor)
+            }
+            if (!asinExactMatch && !(titleMatch && authorMatch)) return@filter false
+            if (englishOnly && !prod.language.equals("english", ignoreCase = true)) return@filter false
+            if (hideAbridged && prod.formatType.equals("abridged", ignoreCase = true)) return@filter false
+            val isDramatized = prod.title.contains("Dramatized", ignoreCase = true) ||
+                prod.subtitle.contains("Dramatized", ignoreCase = true) ||
+                prod.authors.any { it.contains("Full Cast", ignoreCase = true) }
+            if (hideDramatized && isDramatized) return@filter false
+            true
+        }
+
+        // Deduplicate editions by normalized title/author
+        val deduped = LinkedHashMap<String, CatalogProduct>()
+        for (prod in filtered) {
+            val key = ReleaseRepository.computeGroupKey(prod.title, prod.authors.joinToString(", "))
+            val existing = deduped[key]
+            if (existing == null) {
+                deduped[key] = prod
+            } else if (existing.coverUrl.isBlank() && prod.coverUrl.isNotBlank()) {
+                deduped[key] = prod
+            }
+        }
+
+        deduped.values.sortedWith(
+            compareBy<CatalogProduct> { it.seriesSequence ?: Int.MAX_VALUE }
+                .thenBy { if (it.releaseDateIso == "TBA") "9999-99-99" else it.releaseDateIso }
+                .thenBy { it.title.lowercase(Locale.US) }
+        )
+    }
+
     suspend fun searchCatalog(
         author: String? = null,
         narrator: String? = null,
@@ -698,10 +831,12 @@ object AudibleApiClient {
         asin: String? = null,
         numResults: Int = 50,
         maxPages: Int = 3,
-        forceRefresh: Boolean = false
+        forceRefresh: Boolean = false,
+        stopAtRecentCutoff: Boolean = true,
+        metrics: SyncMetricsCollector? = null
     ): List<CatalogProduct> = withContext(Dispatchers.IO) {
         if (!asin.isNullOrBlank() && asin.trim().matches(Regex("^[A-Z0-9]{10}$", RegexOption.IGNORE_CASE))) {
-            return@withContext fetchByAsin(asin.trim().uppercase(Locale.US), forceRefresh)
+            return@withContext fetchByAsin(asin.trim().uppercase(Locale.US), forceRefresh, metrics)
         }
 
         val baseParams = mutableListOf(
@@ -721,7 +856,7 @@ object AudibleApiClient {
         }
 
         val baseUrl = catalogBaseUrl()
-        val combinedKey = "$baseUrl?${baseParams.joinToString("&")}&maxPages=$maxPages"
+        val combinedKey = "$baseUrl?${baseParams.joinToString("&")}&maxPages=$maxPages&cutoff=$stopAtRecentCutoff"
         if (!forceRefresh) {
             memoryCache.get(combinedKey)?.let { return@withContext it }
         }
@@ -731,7 +866,7 @@ object AudibleApiClient {
 
         for (page in 0 until maxPages.coerceAtLeast(1)) {
             val pageUrlStr = "$baseUrl?${baseParams.joinToString("&")}&page=$page"
-            val jsonStr = fetchWithDiskCache(pageUrlStr, forceRefresh) ?: break
+            val jsonStr = fetchWithDiskCache(pageUrlStr, forceRefresh, metrics) ?: break
             val rootObj = runCatching { JSONObject(jsonStr) }.getOrNull() ?: break
             val rawProductsArr = rootObj.optJSONArray("products") ?: break
             val rawCount = rawProductsArr.length()
@@ -741,7 +876,8 @@ object AudibleApiClient {
                 accumulated.putIfAbsent(prod.asin, prod)
             }
 
-            val reachedPastCutoff = parsedPage.any { it.releaseDateIso != "TBA" && it.releaseDateIso < cutoffIso }
+            val reachedPastCutoff = stopAtRecentCutoff &&
+                parsedPage.any { it.releaseDateIso != "TBA" && it.releaseDateIso < cutoffIso }
             if (rawCount < numResults.coerceAtMost(50) || reachedPastCutoff) {
                 break
             }
@@ -754,12 +890,16 @@ object AudibleApiClient {
         finalList
     }
 
-    private suspend fun fetchByAsin(asin: String, forceRefresh: Boolean): List<CatalogProduct> {
+    private suspend fun fetchByAsin(
+        asin: String,
+        forceRefresh: Boolean,
+        metrics: SyncMetricsCollector? = null
+    ): List<CatalogProduct> {
         val urlStr = "${catalogBaseUrl()}/$asin?response_groups=$RESPONSE_GROUPS&image_sizes=$IMAGE_SIZES"
         if (!forceRefresh) {
             memoryCache.get(urlStr)?.let { return it }
         }
-        val jsonStr = fetchWithDiskCache(urlStr, forceRefresh) ?: return emptyList()
+        val jsonStr = fetchWithDiskCache(urlStr, forceRefresh, metrics) ?: return emptyList()
         val root = runCatching { JSONObject(jsonStr) }.getOrNull() ?: return emptyList()
         val prodObj = root.optJSONObject("product") ?: return emptyList()
         val parsed = listOfNotNull(parseProductObject(prodObj))
@@ -769,7 +909,11 @@ object AudibleApiClient {
         return parsed
     }
 
-    private suspend fun fetchWithDiskCache(urlStr: String, forceRefresh: Boolean): String? {
+    private suspend fun fetchWithDiskCache(
+        urlStr: String,
+        forceRefresh: Boolean,
+        metrics: SyncMetricsCollector? = null
+    ): String? {
         val dir = diskCacheDir
         val cacheFile = dir?.let { File(it, cacheKeyHash(urlStr) + ".json") }
 
@@ -782,11 +926,11 @@ object AudibleApiClient {
 
         val freshJson = executeGetWithRetry(URL(urlStr))
         if (freshJson != null && cacheFile != null) {
-            runCatching { cacheFile.writeText(freshJson, Charsets.UTF_8) }
+            writeTextAtomic(cacheFile, freshJson)
         } else if (freshJson == null) {
-            syncNetworkErrorCount.incrementAndGet()
-            if (cacheFile != null && cacheFile.exists()) {
-                syncUsedStaleCacheCount.incrementAndGet()
+            metrics?.networkErrorCount?.incrementAndGet()
+            if (cacheFile != null && cacheFile.exists() && cacheFile.length() > 0) {
+                metrics?.usedStaleCacheCount?.incrementAndGet()
                 runCatching { return cacheFile.readText(Charsets.UTF_8) }
             }
         }

@@ -13,11 +13,13 @@ class BootRescheduleReceiver : BroadcastReceiver() {
             action == Intent.ACTION_TIMEZONE_CHANGED ||
             action == Intent.ACTION_TIME_CHANGED
         ) {
-            val prefs = ReleaseRepository(context).getPrefs()
+            val prefs = ReleaseRepository.get(context).getPrefs()
+            val forceReschedule = action == Intent.ACTION_TIMEZONE_CHANGED || action == Intent.ACTION_TIME_CHANGED
             ReleaseCheckWorker.scheduleDailyCheck(
                 context = context,
                 targetHour = prefs.notifyHour,
-                targetMinute = prefs.notifyMinute
+                targetMinute = prefs.notifyMinute,
+                replaceExisting = forceReschedule
             )
         }
     }

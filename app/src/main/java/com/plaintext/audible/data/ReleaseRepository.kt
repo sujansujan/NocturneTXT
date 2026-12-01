@@ -3,6 +3,7 @@ package com.plaintext.audible.data
 import android.content.Context
 import android.content.SharedPreferences
 import androidx.compose.runtime.Immutable
+import com.plaintext.audible.widget.NocturneWidgetProvider
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -26,7 +27,13 @@ enum class AudibleMarketplace(val code: String, val domain: String, val label: S
     IN("IN", "audible.in", "IN (.in)"),
     UK("UK", "audible.co.uk", "UK (.co.uk)"),
     CA("CA", "audible.ca", "CA (.ca)"),
-    AU("AU", "audible.com.au", "AU (.com.au)");
+    AU("AU", "audible.com.au", "AU (.com.au)"),
+    DE("DE", "audible.de", "DE (.de)"),
+    FR("FR", "audible.fr", "FR (.fr)"),
+    JP("JP", "audible.co.jp", "JP (.co.jp)"),
+    ES("ES", "audible.es", "ES (.es)"),
+    IT("IT", "audible.it", "IT (.it)"),
+    BR("BR", "audible.com.br", "BR (.com.br)");
 
     companion object {
         fun fromCode(code: String): AudibleMarketplace =
@@ -88,7 +95,8 @@ data class FilterPrefs(
     val themeModeCode: String = "SYSTEM",
     val notifyHour: Int = 9,
     val notifyMinute: Int = 0,
-    val marketplaceCode: String = "US"
+    val marketplaceCode: String = "US",
+    val abbMirrorUrl: String = ""
 ) {
     val marketplace: AudibleMarketplace
         get() = AudibleMarketplace.fromCode(marketplaceCode)
@@ -105,11 +113,12 @@ data class MarkReadOutcome(
     val wasPinned: PinnedReleaseEntity? = null
 )
 
-class ReleaseRepository(context: Context) {
-    private val db = AppDatabase.get(context)
+class ReleaseRepository private constructor(context: Context) {
+    private val appContext = context.applicationContext
+    private val db = AppDatabase.get(appContext)
     val dao = db.dao()
     private val prefs: SharedPreferences =
-        context.getSharedPreferences("pts_audible_prefs", Context.MODE_PRIVATE)
+        appContext.getSharedPreferences("pts_audible_prefs", Context.MODE_PRIVATE)
     private val syncMutex = Mutex()
     private val syncSemaphore = Semaphore(4)
     private val abbSemaphore = Semaphore(1)
@@ -131,6 +140,15 @@ class ReleaseRepository(context: Context) {
 
     companion object {
         private const val ABB_DAILY_INTERVAL_MS = 20L * 60L * 60L * 1000L
+
+        @Volatile
+        private var INSTANCE: ReleaseRepository? = null
+
+        fun get(context: Context): ReleaseRepository {
+            return INSTANCE ?: synchronized(this) {
+                INSTANCE ?: ReleaseRepository(context.applicationContext).also { INSTANCE = it }
+            }
+        }
 
         fun normalizeTitleForGrouping(rawTitle: String): String {
             val beforeColon = rawTitle.substringBefore(":").trim().ifBlank { rawTitle }
@@ -189,6 +207,30 @@ class ReleaseRepository(context: Context) {
             return Regex("\\b$escaped\\b", RegexOption.IGNORE_CASE).containsMatchIn(cand)
         }
 
+        fun productMatchesSeriesItem(prod: CatalogProduct, item: TrackedItemEntity, effectiveExtId: String? = item.externalId): Boolean {
+            if (item.type != TrackType.SERIES) return false
+            val qNorm = item.queryValue.trim()
+            val pAsin = effectiveExtId?.substringBefore("|")?.trim().orEmpty()
+            val pAuthor = if (effectiveExtId?.contains("|") == true) effectiveExtId.substringAfter("|").trim() else ""
+
+            val asinExactMatch = pAsin.isNotBlank() &&
+                prod.seriesAsin.isNotBlank() &&
+                prod.seriesAsin.equals(pAsin, ignoreCase = true)
+
+            val titleMatchesSeries = prod.seriesTitle.isNotBlank() && (
+                prod.seriesTitle.equals(qNorm, ignoreCase = true) ||
+                    prod.seriesTitle.equals("$qNorm Series", ignoreCase = true) ||
+                    prod.seriesTitle.equals("The $qNorm Series", ignoreCase = true) ||
+                    (pAsin.isBlank() && prod.seriesTitle.contains(qNorm, ignoreCase = true))
+                )
+
+            val authorMatchesPinned = pAuthor.isBlank() || prod.authors.any { a ->
+                matchesPersonNameExactOrWordBoundary(a, pAuthor)
+            }
+
+            return asinExactMatch || (titleMatchesSeries && authorMatchesPinned)
+        }
+
         fun releaseMatchesTrackedItem(rel: ReleaseEntity, item: TrackedItemEntity): Boolean {
             val q = item.queryValue.trim()
             val pAsin = item.pinnedAsin
@@ -229,11 +271,87 @@ class ReleaseRepository(context: Context) {
                 }
             }
         }
+
+        fun isProductDramatized(prod: CatalogProduct): Boolean {
+            return prod.title.contains("Dramatized", ignoreCase = true) ||
+                prod.subtitle.contains("Dramatized", ignoreCase = true) ||
+                prod.authors.any { it.contains("Full Cast", ignoreCase = true) }
+        }
+
+        /**
+         * Matches a release against the `/` local filter query, supporting optional power-user prefixes:
+         * `nar:<name>`, `aut:<name>`, `ser:<name>`, `>20h`, `<10h`, `tba`, `abb`, `pin`
+         */
+        fun matchesLocalFilter(
+            rel: ReleaseEntity,
+            rawQuery: String,
+            isPinned: Boolean = false
+        ): Boolean {
+            val q = rawQuery.trim()
+            if (q.isBlank()) return true
+
+            val tokens = q.split(Regex("\\s+")).filter { it.isNotBlank() }
+            if (tokens.isEmpty()) return true
+
+            val hasSpecialSyntax = tokens.any { tok ->
+                val low = tok.lowercase(Locale.US)
+                low.startsWith("nar:") || low.startsWith("aut:") || low.startsWith("ser:") ||
+                    low.startsWith(">") || low.startsWith("<") ||
+                    low == "tba" || low == "abb" || low == "pin"
+            }
+
+            if (!hasSpecialSyntax) {
+                return rel.title.contains(q, ignoreCase = true) ||
+                    rel.authors.contains(q, ignoreCase = true) ||
+                    rel.narrators.contains(q, ignoreCase = true) ||
+                    rel.seriesTitle.contains(q, ignoreCase = true) ||
+                    rel.asin.equals(q, ignoreCase = true)
+            }
+
+            return tokens.all { tok ->
+                val low = tok.lowercase(Locale.US)
+                when {
+                    low.startsWith("nar:") -> {
+                        val term = tok.substringAfter(":")
+                        term.isBlank() || rel.narrators.contains(term, ignoreCase = true)
+                    }
+                    low.startsWith("aut:") -> {
+                        val term = tok.substringAfter(":")
+                        term.isBlank() || rel.authors.contains(term, ignoreCase = true)
+                    }
+                    low.startsWith("ser:") -> {
+                        val term = tok.substringAfter(":")
+                        term.isBlank() || rel.seriesTitle.contains(term, ignoreCase = true)
+                    }
+                    low.startsWith(">") && low.endsWith("h") -> {
+                        val hrs = low.removePrefix(">").removeSuffix("h").toIntOrNull()
+                        hrs == null || (rel.runtimeMinutes > 0 && rel.runtimeMinutes >= hrs * 60)
+                    }
+                    low.startsWith("<") && low.endsWith("h") -> {
+                        val hrs = low.removePrefix("<").removeSuffix("h").toIntOrNull()
+                        hrs == null || (rel.runtimeMinutes > 0 && rel.runtimeMinutes <= hrs * 60)
+                    }
+                    low == "tba" -> rel.releaseDateIso == "TBA"
+                    low == "abb" -> rel.abbAvailable
+                    low == "pin" -> isPinned
+                    else -> rel.title.contains(tok, ignoreCase = true) ||
+                        rel.authors.contains(tok, ignoreCase = true) ||
+                        rel.narrators.contains(tok, ignoreCase = true) ||
+                        rel.seriesTitle.contains(tok, ignoreCase = true) ||
+                        rel.asin.equals(tok, ignoreCase = true)
+                }
+            }
+        }
     }
 
     init {
-        AudibleApiClient.initCache(context.applicationContext.cacheDir)
-        AudibleApiClient.activeMarketplace = _prefsFlow.value.marketplace
+        AudibleApiClient.initCache(appContext.cacheDir)
+        val initial = _prefsFlow.value
+        AudibleApiClient.activeMarketplace = initial.marketplace
+        AudibleApiClient.customAbbMirror = initial.abbMirrorUrl
+        prefs.getString("last_working_abb_mirror", "")?.takeIf { it.isNotBlank() }?.let {
+            AudibleApiClient.lastWorkingAbbMirror = it
+        }
     }
 
     private fun readPrefs(): FilterPrefs = FilterPrefs(
@@ -246,7 +364,8 @@ class ReleaseRepository(context: Context) {
         themeModeCode = prefs.getString("theme_mode", "SYSTEM") ?: "SYSTEM",
         notifyHour = prefs.getInt("notify_hour", 9).coerceIn(0, 23),
         notifyMinute = prefs.getInt("notify_minute", 0).coerceIn(0, 59),
-        marketplaceCode = prefs.getString("marketplace_code", "US") ?: "US"
+        marketplaceCode = prefs.getString("marketplace_code", "US") ?: "US",
+        abbMirrorUrl = prefs.getString("abb_mirror_url", "") ?: ""
     )
 
     fun getPrefs(): FilterPrefs = readPrefs().also { _prefsFlow.value = it }
@@ -254,7 +373,8 @@ class ReleaseRepository(context: Context) {
     fun savePrefs(newPrefs: FilterPrefs) {
         val sanitized = newPrefs.copy(
             notifyHour = newPrefs.notifyHour.coerceIn(0, 23),
-            notifyMinute = newPrefs.notifyMinute.coerceIn(0, 59)
+            notifyMinute = newPrefs.notifyMinute.coerceIn(0, 59),
+            abbMirrorUrl = AudibleApiClient.normalizeMirrorBaseUrl(newPrefs.abbMirrorUrl)
         )
         prefs.edit()
             .putBoolean("english_only", sanitized.englishOnly)
@@ -267,9 +387,23 @@ class ReleaseRepository(context: Context) {
             .putInt("notify_hour", sanitized.notifyHour)
             .putInt("notify_minute", sanitized.notifyMinute)
             .putString("marketplace_code", sanitized.marketplaceCode)
+            .putString("abb_mirror_url", sanitized.abbMirrorUrl)
             .apply()
         AudibleApiClient.activeMarketplace = sanitized.marketplace
+        AudibleApiClient.customAbbMirror = sanitized.abbMirrorUrl
         _prefsFlow.value = sanitized
+        notifyWidgets()
+    }
+
+    private fun persistWorkingAbbMirror() {
+        val working = AudibleApiClient.lastWorkingAbbMirror
+        if (working.isNotBlank()) {
+            prefs.edit().putString("last_working_abb_mirror", working).apply()
+        }
+    }
+
+    private fun notifyWidgets() {
+        runCatching { NocturneWidgetProvider.refreshAll(appContext) }
     }
 
     private fun readSyncTelemetry(): SyncTelemetry = SyncTelemetry(
@@ -302,7 +436,8 @@ class ReleaseRepository(context: Context) {
         rawQuery: String,
         lastReadSequence: Int = 0,
         initialThumbnailUrl: String = "",
-        externalId: String? = null
+        externalId: String? = null,
+        skipNetworkPortrait: Boolean = false
     ): Boolean {
         val cleaned = if (type == TrackType.AUTHOR || type == TrackType.NARRATOR || type == TrackType.SERIES) {
             AudibleApiClient.formatCanonicalName(rawQuery)
@@ -328,14 +463,18 @@ class ReleaseRepository(context: Context) {
             return false
         }
 
-        val resolvedThumb = when (type) {
-            TrackType.AUTHOR -> {
-                AudibleApiClient.fetchAudibleAuthorImageUrl(cleaned, externalId?.substringBefore("|")) ?: initialThumbnailUrl
+        val resolvedThumb = if (skipNetworkPortrait || initialThumbnailUrl.isNotBlank()) {
+            initialThumbnailUrl
+        } else {
+            when (type) {
+                TrackType.AUTHOR -> {
+                    AudibleApiClient.fetchAudibleAuthorImageUrl(cleaned, externalId?.substringBefore("|")) ?: initialThumbnailUrl
+                }
+                TrackType.NARRATOR -> {
+                    AudibleApiClient.fetchNarratorPortraitUrl(cleaned) ?: initialThumbnailUrl
+                }
+                else -> initialThumbnailUrl
             }
-            TrackType.NARRATOR -> {
-                AudibleApiClient.fetchNarratorPortraitUrl(cleaned) ?: initialThumbnailUrl
-            }
-            else -> initialThumbnailUrl
         }
 
         dao.insertTrackedItem(
@@ -405,6 +544,7 @@ class ReleaseRepository(context: Context) {
                 seriesTitle = rel.seriesTitle,
                 seriesSequence = rel.seriesSequence
             )
+            persistWorkingAbbMirror()
             if (match.available) {
                 dao.updateAbbAvailability(
                     asin = rel.asin,
@@ -469,6 +609,7 @@ class ReleaseRepository(context: Context) {
                         )
                     }
                 }
+                persistWorkingAbbMirror()
             } finally {
                 _isCheckingAbb.value = false
             }
@@ -490,15 +631,16 @@ class ReleaseRepository(context: Context) {
             syncCatalogInternal(forceRefresh)
         } finally {
             _isSyncing.value = false
+            notifyWidgets()
         }
     }
 
     private suspend fun syncCatalogInternal(forceRefresh: Boolean): List<ReleaseEntity> {
         val filterPrefs = getPrefs()
         AudibleApiClient.activeMarketplace = filterPrefs.marketplace
+        AudibleApiClient.customAbbMirror = filterPrefs.abbMirrorUrl
         AudibleApiClient.pruneStaleDiskCache()
-        AudibleApiClient.syncNetworkErrorCount.set(0)
-        AudibleApiClient.syncUsedStaleCacheCount.set(0)
+        val syncMetrics = SyncMetricsCollector()
 
         val tracked = dao.getAllTrackedItems()
         if (tracked.isEmpty()) {
@@ -515,13 +657,9 @@ class ReleaseRepository(context: Context) {
         val existingReleases = dao.getAllReleases()
         val existingByAsin = existingReleases.associateBy { it.asin }
         val existingByGroupKey = existingReleases.associateBy { rel ->
-            val normT = normalizeTitleForGrouping(rel.title)
-            val normA = rel.authors.split(",").firstOrNull()?.lowercase(Locale.US)
-                ?.replace(Regex("[^a-z0-9]"), "") ?: ""
-            "${normT}_${normA}"
+            computeGroupKey(rel.title, rel.authors)
         }
 
-        val todayIso = LocalDate.now().toString()
         val recentCutoffIso = LocalDate.now().minusDays(30).toString()
 
         val dndBooks = dndRules.filter { it.targetType == DndTargetType.BOOK }
@@ -537,12 +675,14 @@ class ReleaseRepository(context: Context) {
                             TrackType.AUTHOR -> AudibleApiClient.searchCatalog(
                                 author = item.queryValue,
                                 maxPages = 3,
-                                forceRefresh = forceRefresh
+                                forceRefresh = forceRefresh,
+                                metrics = syncMetrics
                             )
                             TrackType.NARRATOR -> AudibleApiClient.searchCatalog(
                                 narrator = item.queryValue,
                                 maxPages = 2,
-                                forceRefresh = forceRefresh
+                                forceRefresh = forceRefresh,
+                                metrics = syncMetrics
                             )
                             TrackType.SERIES -> {
                                 val pinnedAuthor = item.pinnedAuthor
@@ -550,14 +690,16 @@ class ReleaseRepository(context: Context) {
                                     author = pinnedAuthor.ifBlank { null },
                                     titleOrSeries = item.queryValue,
                                     maxPages = 2,
-                                    forceRefresh = forceRefresh
+                                    forceRefresh = forceRefresh,
+                                    metrics = syncMetrics
                                 )
                             }
                             TrackType.BOOK -> AudibleApiClient.searchCatalog(
                                 asin = item.pinnedAsin.ifBlank { item.queryValue },
                                 titleOrSeries = item.queryValue,
                                 maxPages = 1,
-                                forceRefresh = forceRefresh
+                                forceRefresh = forceRefresh,
+                                metrics = syncMetrics
                             )
                         }
                         val doneNow = completedCounter.incrementAndGet()
@@ -592,7 +734,6 @@ class ReleaseRepository(context: Context) {
                 TrackType.BOOK -> item.queryValue
             }
 
-            // Strictly filter results to products that actually belong to this tracked source
             val matchingProducts = when (item.type) {
                 TrackType.AUTHOR -> results.filter { prod ->
                     prod.authors.any { a -> matchesPersonNameExactOrWordBoundary(a, canonicalName) }
@@ -657,8 +798,8 @@ class ReleaseRepository(context: Context) {
                 item.thumbnailUrl.isBlank() ||
                     item.thumbnailUrl in bookCoversSet ||
                     (!isVerifiedPortrait && item.thumbnailUrl !in matchingCovers) ||
-                    forceRefresh && !isVerifiedPortrait
-            )
+                    (forceRefresh && !isVerifiedPortrait)
+                )
 
             var updatedThumb = item.thumbnailUrl
             if (item.thumbnailUrl.isBlank() || isAuthorThumbMissingOrStale) {
@@ -673,11 +814,9 @@ class ReleaseRepository(context: Context) {
                 if (!portrait.isNullOrBlank()) {
                     updatedThumb = portrait
                 } else if (matchingCovers.isNotEmpty()) {
-                    // Only fall back to covers of books ACTUALLY written/narrated by this source
                     updatedThumb = matchingCovers.firstOrNull { it !in assignedThumbnails }
                         ?: matchingCovers.first()
                 } else if (isAuthorThumbMissingOrStale && !isVerifiedPortrait) {
-                    // Clear stale wrong cover rather than keeping an unrelated author's image
                     updatedThumb = ""
                 }
             }
@@ -693,9 +832,7 @@ class ReleaseRepository(context: Context) {
             }
         }
 
-        val trackedSeriesLastRead = tracked.filter { it.type == TrackType.SERIES }
-            .associate { it.queryValue.lowercase(Locale.US) to it.lastReadSequence }
-
+        val trackedSeriesItems = tracked.filter { it.type == TrackType.SERIES && it.lastReadSequence > 0 }
         val groupedEditions = linkedMapOf<String, EditionGroup>()
 
         for ((item, results) in fetchedPairs) {
@@ -707,24 +844,7 @@ class ReleaseRepository(context: Context) {
             for (prod in results) {
                 when (item.type) {
                     TrackType.SERIES -> {
-                        val asinExactMatch = pinnedAsin.isNotBlank() &&
-                            prod.seriesAsin.isNotBlank() &&
-                            prod.seriesAsin.equals(pinnedAsin, ignoreCase = true)
-
-                        val titleMatchesSeries = prod.seriesTitle.isNotBlank() && (
-                            prod.seriesTitle.equals(qNorm, ignoreCase = true) ||
-                                prod.seriesTitle.equals("$qNorm Series", ignoreCase = true) ||
-                                prod.seriesTitle.equals("The $qNorm Series", ignoreCase = true) ||
-                                (pinnedAsin.isBlank() && prod.seriesTitle.contains(qNorm, ignoreCase = true))
-                        )
-
-                        val authorMatchesPinned = pinnedAuthor.isBlank() || prod.authors.any { a ->
-                            matchesPersonNameExactOrWordBoundary(a, pinnedAuthor)
-                        }
-
-                        if (!asinExactMatch && !(titleMatchesSeries && authorMatchesPinned)) {
-                            continue
-                        }
+                        if (!productMatchesSeriesItem(prod, item, effExt)) continue
                     }
                     TrackType.AUTHOR -> {
                         val authorMatches = prod.authors.take(2).any { a ->
@@ -754,11 +874,12 @@ class ReleaseRepository(context: Context) {
                     continue
                 }
 
-                if (prod.seriesTitle.isNotBlank() && prod.seriesSequence != null && prod.releaseDateIso > todayIso) {
-                    val sKey = prod.seriesTitle.trim().lowercase(Locale.US)
-                    val userLastRead = trackedSeriesLastRead.entries
-                        .firstOrNull { (k, _) -> sKey.equals(k, ignoreCase = true) || sKey.contains(k) }?.value ?: 0
-                    if (userLastRead > 0 && prod.seriesSequence <= userLastRead) {
+                // Strictly match tracked series using ASIN/author guards before applying lastReadSequence filter
+                if (prod.seriesTitle.isNotBlank() && prod.seriesSequence != null && trackedSeriesItems.isNotEmpty()) {
+                    val matchedSeries = trackedSeriesItems.firstOrNull { s ->
+                        productMatchesSeriesItem(prod, s, effectiveExternalIds[s.id] ?: s.externalId)
+                    }
+                    if (matchedSeries != null && prod.seriesSequence <= matchedSeries.lastReadSequence) {
                         continue
                     }
                 }
@@ -767,9 +888,7 @@ class ReleaseRepository(context: Context) {
                     continue
                 }
                 val isAbridged = prod.formatType.equals("abridged", ignoreCase = true)
-                val isDramatized = prod.title.contains("Dramatized Adaptation", ignoreCase = true) ||
-                    prod.subtitle.contains("Dramatized Adaptation", ignoreCase = true) ||
-                    prod.authors.any { it.contains("Full Cast", ignoreCase = true) }
+                val isDramatized = isProductDramatized(prod)
 
                 if (filterPrefs.hideAbridged && isAbridged) continue
                 if (filterPrefs.hideDramatized && isDramatized) continue
@@ -778,11 +897,7 @@ class ReleaseRepository(context: Context) {
                 if (prod.seriesTitle.isNotBlank() && prod.seriesTitle.lowercase(Locale.US) in dndSeries) continue
                 if (prod.seriesAsin.isNotBlank() && prod.seriesAsin.lowercase(Locale.US) in dndSeries) continue
 
-                val normTitle = normalizeTitleForGrouping(prod.title)
-                val normAuthor = prod.authors.firstOrNull()?.lowercase(Locale.US)
-                    ?.replace(Regex("[^a-z0-9]"), "") ?: ""
-                val groupKey = "${normTitle}_${normAuthor}"
-
+                val groupKey = computeGroupKey(prod.title, prod.authors.joinToString(", "))
                 val existingGroup = groupedEditions[groupKey]
                 if (existingGroup == null) {
                     val newGroup = EditionGroup(primaryProduct = prod)
@@ -797,12 +912,11 @@ class ReleaseRepository(context: Context) {
             }
         }
 
+        val syncTimestampMs = System.currentTimeMillis()
         val finalEntities = groupedEditions.entries.map { (groupKey, group) ->
             val prod = group.primaryProduct
             val prev = existingByAsin[prod.asin] ?: existingByGroupKey[groupKey]
-            val isDramatized = prod.title.contains("Dramatized", ignoreCase = true) ||
-                prod.subtitle.contains("Dramatized", ignoreCase = true)
-
+            val isDramatized = isProductDramatized(prod)
             val newNarratorsStr = prod.narrators.joinToString(", ").ifBlank { "TBA" }
 
             val didDateShiftNow = prev != null &&
@@ -840,7 +954,7 @@ class ReleaseRepository(context: Context) {
                 isNewDiscovery = prev?.isNewDiscovery ?: true,
                 notifiedSevenDay = prev?.notifiedSevenDay ?: false,
                 notifiedReleaseDay = prev?.notifiedReleaseDay ?: false,
-                firstSeenEpochMs = prev?.firstSeenEpochMs ?: System.currentTimeMillis(),
+                firstSeenEpochMs = prev?.firstSeenEpochMs ?: syncTimestampMs,
                 coverUrl = prod.coverUrl,
                 synopsis = prod.synopsis,
                 runtimeMinutes = prod.runtimeMinutes,
@@ -853,12 +967,13 @@ class ReleaseRepository(context: Context) {
                 abbMagnetUri = prev?.abbMagnetUri ?: "",
                 notifiedAbbAvailable = prev?.notifiedAbbAvailable ?: false,
                 notifiedDateShift = if (didDateShiftNow) false else (prev?.notifiedDateShift ?: false),
-                notifiedNarratorAnnounced = if (didNarratorAnnounceNow) false else (prev?.notifiedNarratorAnnounced ?: false)
+                notifiedNarratorAnnounced = if (didNarratorAnnounceNow) false else (prev?.notifiedNarratorAnnounced ?: false),
+                lastSyncedEpochMs = syncTimestampMs
             )
         }
 
-        val errCount = AudibleApiClient.syncNetworkErrorCount.get()
-        val staleCount = AudibleApiClient.syncUsedStaleCacheCount.get()
+        val errCount = syncMetrics.networkErrorCount.get()
+        val staleCount = syncMetrics.usedStaleCacheCount.get()
         if (finalEntities.isEmpty() && existingReleases.isNotEmpty() && errCount > 0) {
             saveSyncTelemetry(
                 sourcesCount = tracked.size,
@@ -868,7 +983,7 @@ class ReleaseRepository(context: Context) {
             return existingReleases
         }
 
-        dao.replaceSyncedReleases(finalEntities)
+        dao.replaceSyncedReleases(finalEntities, syncTimestampMs)
         saveSyncTelemetry(
             sourcesCount = tracked.size,
             errorCount = errCount,
@@ -876,6 +991,12 @@ class ReleaseRepository(context: Context) {
         )
 
         return checkPendingAbbReleases(forceAbbCheck = forceRefresh)
+    }
+
+    suspend fun markReleaseReadByAsin(asin: String): Boolean {
+        val rel = dao.findReleaseByAsin(asin) ?: return false
+        markReleaseRead(rel)
+        return true
     }
 
     suspend fun markReleaseRead(rel: ReleaseEntity): MarkReadOutcome {
@@ -896,7 +1017,6 @@ class ReleaseRepository(context: Context) {
         )
         dao.upsertReadBook(readBook)
 
-        // Advance lastReadSequence on any matching tracked SERIES
         val allTracked = dao.getAllTrackedItems()
         val updatedSeriesPrev = mutableListOf<Pair<Long, Int>>()
         val seq = rel.seriesSequence
@@ -909,7 +1029,6 @@ class ReleaseRepository(context: Context) {
             }
         }
 
-        // Auto-complete standalone tracked BOOK if matched
         val matchedBook = allTracked.firstOrNull {
             it.type == TrackType.BOOK && releaseMatchesTrackedItem(rel, it)
         }
@@ -917,7 +1036,6 @@ class ReleaseRepository(context: Context) {
             dao.deleteTrackedItem(matchedBook)
         }
 
-        // Clear any pin on this release (store for undo)
         val existingPin = dao.getAllPinnedReleases().firstOrNull {
             it.asin.equals(rel.asin, ignoreCase = true) ||
                 (it.groupKey.isNotBlank() && it.groupKey == groupKey)
@@ -927,12 +1045,35 @@ class ReleaseRepository(context: Context) {
             if (groupKey.isNotBlank()) dao.deletePinnedReleaseByGroupKey(groupKey)
         }
 
+        notifyWidgets()
         return MarkReadOutcome(
             readBook = readBook,
             archivedTrackedBook = matchedBook,
             previousSeriesSequences = updatedSeriesPrev,
             wasPinned = existingPin
         )
+    }
+
+    suspend fun markCatalogProductRead(prod: CatalogProduct) {
+        val authorsStr = prod.authors.joinToString(", ").ifBlank { "Unknown Author" }
+        val groupKey = computeGroupKey(prod.title, authorsStr)
+        dao.upsertReadBook(
+            ReadBookEntity(
+                asin = prod.asin,
+                groupKey = groupKey,
+                title = prod.title,
+                authors = authorsStr,
+                narrators = prod.narrators.joinToString(", ").ifBlank { "TBA" },
+                seriesTitle = prod.seriesTitle,
+                seriesAsin = prod.seriesAsin,
+                seriesSequence = prod.seriesSequence,
+                runtimeMinutes = prod.runtimeMinutes,
+                coverUrl = prod.coverUrl,
+                releaseDateIso = prod.releaseDateIso,
+                readAtEpochMs = System.currentTimeMillis()
+            )
+        )
+        notifyWidgets()
     }
 
     suspend fun undoMarkRead(outcome: MarkReadOutcome) {
@@ -949,6 +1090,7 @@ class ReleaseRepository(context: Context) {
         if (outcome.wasPinned != null) {
             dao.upsertPinnedRelease(outcome.wasPinned)
         }
+        notifyWidgets()
     }
 
     suspend fun unmarkReadBook(book: ReadBookEntity) {
@@ -956,6 +1098,28 @@ class ReleaseRepository(context: Context) {
         if (book.groupKey.isNotBlank()) {
             dao.deleteReadBookByGroupKey(book.groupKey)
         }
+
+        // Step back tracked series lastReadSequence if this book was the highest read entry
+        val seq = book.seriesSequence
+        if (book.seriesTitle.isNotBlank() && seq != null) {
+            val allTracked = dao.getAllTrackedItems().filter { it.type == TrackType.SERIES }
+            val remainingRead = dao.getAllReadBooks()
+            for (s in allTracked) {
+                val matchesSeries = (s.pinnedAsin.isNotBlank() && s.pinnedAsin.equals(book.seriesAsin, ignoreCase = true)) ||
+                    book.seriesTitle.equals(s.queryValue, ignoreCase = true)
+                if (matchesSeries && s.lastReadSequence == seq) {
+                    val highestRemaining = remainingRead
+                        .filter { r ->
+                            (s.pinnedAsin.isNotBlank() && s.pinnedAsin.equals(r.seriesAsin, ignoreCase = true)) ||
+                                r.seriesTitle.equals(s.queryValue, ignoreCase = true)
+                        }
+                        .mapNotNull { it.seriesSequence }
+                        .maxOrNull() ?: (seq - 1).coerceAtLeast(0)
+                    dao.updateSeriesReadSequence(s.id, highestRemaining.coerceAtMost(seq - 1).coerceAtLeast(0))
+                }
+            }
+        }
+        notifyWidgets()
     }
 
     suspend fun togglePinRelease(rel: ReleaseEntity): Boolean {
@@ -965,7 +1129,7 @@ class ReleaseRepository(context: Context) {
             it.asin.equals(rel.asin, ignoreCase = true) ||
                 (it.groupKey.isNotBlank() && it.groupKey == groupKey)
         }
-        return if (matched != null) {
+        val nowPinned = if (matched != null) {
             dao.deletePinnedReleaseByAsin(matched.asin)
             if (groupKey.isNotBlank()) dao.deletePinnedReleaseByGroupKey(groupKey)
             false
@@ -980,6 +1144,8 @@ class ReleaseRepository(context: Context) {
             )
             true
         }
+        notifyWidgets()
+        return nowPinned
     }
 
     suspend fun editTrackedItemAndRefresh(
@@ -1022,17 +1188,85 @@ class ReleaseRepository(context: Context) {
             )
         )
         dao.deleteReleaseByAsin(asin)
+        notifyWidgets()
     }
 
-    suspend fun muteSeries(seriesKey: String, displayTitle: String) {
-        if (seriesKey.isBlank()) return
+    suspend fun muteSeries(seriesKey: String, displayTitle: String, seriesAsin: String = "") {
+        val primaryKey = seriesKey.trim().ifBlank { seriesAsin.trim() }
+        if (primaryKey.isBlank()) return
         dao.insertDndRule(
             DndRuleEntity(
-                targetKey = seriesKey.lowercase(Locale.US),
+                targetKey = primaryKey.lowercase(Locale.US),
                 targetType = DndTargetType.SERIES,
-                displayTitle = displayTitle
+                displayTitle = displayTitle.ifBlank { primaryKey }
             )
         )
-        dao.deleteReleasesBySeries(seriesKey)
+        if (seriesAsin.isNotBlank() && !seriesAsin.equals(primaryKey, ignoreCase = true)) {
+            dao.insertDndRule(
+                DndRuleEntity(
+                    targetKey = seriesAsin.trim().lowercase(Locale.US),
+                    targetType = DndTargetType.SERIES,
+                    displayTitle = displayTitle.ifBlank { primaryKey }
+                )
+            )
+        }
+        dao.deleteReleasesBySeries(primaryKey)
+        if (seriesAsin.isNotBlank()) {
+            dao.deleteReleasesBySeries(seriesAsin.trim())
+        }
+        notifyWidgets()
+    }
+
+    suspend fun exportReadLogMarkdown(): String {
+        val books = dao.getAllReadBooks()
+        val totalMins = books.sumOf { it.runtimeMinutes }
+        val fmt = DateTimeFormatter.ofPattern("yyyy-MM-dd", Locale.US)
+        return buildString {
+            appendLine("# NocturneTXT Listening Log")
+            appendLine()
+            appendLine("- Total Books: **${books.size}**")
+            appendLine("- Total Runtime: **${totalMins / 60}h ${totalMins % 60}m**")
+            appendLine()
+            appendLine("| Completed | Title | Series | Author(s) | Narrator(s) | Runtime | ASIN |")
+            appendLine("|---|---|---|---|---|---|---|")
+            for (b in books) {
+                val date = runCatching {
+                    Instant.ofEpochMilli(b.readAtEpochMs).atZone(ZoneId.systemDefault()).toLocalDate().format(fmt)
+                }.getOrDefault("")
+                val series = if (b.seriesTitle.isNotBlank()) {
+                    "${b.seriesTitle}${b.seriesSequence?.let { " #$it" }.orEmpty()}"
+                } else "-"
+                val dur = if (b.runtimeMinutes > 0) "${b.runtimeMinutes / 60}h ${b.runtimeMinutes % 60}m" else "TBA"
+                fun esc(s: String) = s.replace("|", "\\|").replace("\n", " ")
+                appendLine("| $date | ${esc(b.title)} | ${esc(series)} | ${esc(b.authors)} | ${esc(b.narrators)} | $dur | ${b.asin} |")
+            }
+        }
+    }
+
+    suspend fun exportReadLogCsv(): String {
+        val books = dao.getAllReadBooks()
+        val fmt = DateTimeFormatter.ofPattern("yyyy-MM-dd", Locale.US)
+        fun csvEsc(s: String): String = "\"" + s.replace("\"", "\"\"") + "\""
+        return buildString {
+            appendLine("completed_date,asin,title,series,sequence,authors,narrators,runtime_minutes,release_date")
+            for (b in books) {
+                val date = runCatching {
+                    Instant.ofEpochMilli(b.readAtEpochMs).atZone(ZoneId.systemDefault()).toLocalDate().format(fmt)
+                }.getOrDefault("")
+                appendLine(
+                    listOf(
+                        csvEsc(date),
+                        csvEsc(b.asin),
+                        csvEsc(b.title),
+                        csvEsc(b.seriesTitle),
+                        b.seriesSequence?.toString().orEmpty(),
+                        csvEsc(b.authors),
+                        csvEsc(b.narrators),
+                        b.runtimeMinutes.toString(),
+                        csvEsc(b.releaseDateIso)
+                    ).joinToString(",")
+                )
+            }
+        }
     }
 }

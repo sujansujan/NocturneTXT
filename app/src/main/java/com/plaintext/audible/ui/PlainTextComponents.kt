@@ -1,5 +1,6 @@
 package com.plaintext.audible.ui
 
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.provider.Settings
@@ -29,6 +30,9 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -36,6 +40,7 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -46,23 +51,132 @@ import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.plaintext.audible.BuildConfig
 import com.plaintext.audible.data.AudibleApiClient
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.roundToInt
 
 object ThumbnailCache {
-    val memory = object : LruCache<String, ImageBitmap>(200) {}
+    private const val MAX_MEMORY_BYTES = 16 * 1024 * 1024 // 16 MB
+
+    val memory = object : LruCache<String, ImageBitmap>(MAX_MEMORY_BYTES) {
+        override fun sizeOf(key: String, value: ImageBitmap): Int {
+            return (value.width * value.height * 4).coerceAtLeast(1)
+        }
+    }
+
+    private val downloadSemaphore = Semaphore(4)
+    private val loaderScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val inFlight = ConcurrentHashMap<String, Deferred<ImageBitmap?>>()
+
     fun clear() {
         memory.evictAll()
+    }
+
+    suspend fun loadOrFetch(context: Context, coverUrl: String): ImageBitmap? {
+        if (coverUrl.isBlank()) return null
+        memory.get(coverUrl)?.let { return it }
+
+        val appCtx = context.applicationContext
+        val deferred = inFlight.computeIfAbsent(coverUrl) { url ->
+            loaderScope.async {
+                try {
+                    fetchInternal(appCtx, url)?.also { bmp ->
+                        memory.put(url, bmp)
+                    }
+                } finally {
+                    inFlight.remove(url)
+                }
+            }
+        }
+        return runCatching { deferred.await() }.getOrNull()
+    }
+
+    private suspend fun fetchInternal(appCtx: Context, coverUrl: String): ImageBitmap? {
+        val cacheDir = File(appCtx.cacheDir, "covers").apply { mkdirs() }
+        val cacheFile = File(cacheDir, AudibleApiClient.cacheKeyHash(coverUrl) + ".jpg")
+
+        if (cacheFile.exists() && cacheFile.length() > 0) {
+            val cached = runCatching {
+                val bytes = cacheFile.readBytes()
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+            }.getOrNull()
+            if (cached != null) return cached
+        }
+
+        return downloadSemaphore.withPermit {
+            try {
+                val conn = (URL(coverUrl).openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 8_000
+                    readTimeout = 8_000
+                    setRequestProperty("User-Agent", "NocturneTXT/${BuildConfig.VERSION_NAME} (Android)")
+                }
+                try {
+                    if (conn.responseCode in 200..299) {
+                        val rawBytes = conn.inputStream.readBytes()
+                        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                        BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, bounds)
+                        var sampleSize = 1
+                        val minOrig = minOf(bounds.outWidth, bounds.outHeight)
+                        while (minOrig > 0 && (minOrig / sampleSize) >= 360) {
+                            sampleSize *= 2
+                        }
+                        val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+                        val decoded = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, decodeOpts)
+                        if (decoded != null) {
+                            val w = decoded.width.coerceAtLeast(1)
+                            val h = decoded.height.coerceAtLeast(1)
+                            val minDim = minOf(w, h)
+                            val maxDim = maxOf(w, h)
+                            val scale = when {
+                                minDim > 180 -> minOf(180f / minDim.toFloat(), 360f / maxDim.toFloat())
+                                maxDim > 360 -> 360f / maxDim.toFloat()
+                                else -> 1f
+                            }
+                            val scaled = if (scale < 1f) {
+                                val targetW = (w * scale).roundToInt().coerceAtLeast(1)
+                                val targetH = (h * scale).roundToInt().coerceAtLeast(1)
+                                Bitmap.createScaledBitmap(decoded, targetW, targetH, true).also {
+                                    if (it !== decoded) decoded.recycle()
+                                }
+                            } else {
+                                decoded
+                            }
+                            runCatching {
+                                val out = ByteArrayOutputStream()
+                                scaled.compress(Bitmap.CompressFormat.JPEG, 85, out)
+                                val tmp = File(cacheDir, "${cacheFile.name}.${System.nanoTime()}.tmp")
+                                tmp.writeBytes(out.toByteArray())
+                                if (!tmp.renameTo(cacheFile)) {
+                                    cacheFile.writeBytes(out.toByteArray())
+                                    tmp.delete()
+                                }
+                            }
+                            scaled.asImageBitmap()
+                        } else null
+                    } else null
+                } finally {
+                    conn.disconnect()
+                }
+            } catch (_: Exception) {
+                null
+            }
+        }
     }
 }
 
@@ -153,6 +267,105 @@ fun asciiCountdownBar(daysUntil: Long, cells: Int = 6): String {
     return "[" + "#".repeat(filled) + "-".repeat(cells - filled) + "]"
 }
 
+/**
+ * Pure-Compose ASCII pull-to-refresh wrapper:
+ * `v PULL TO SYNC [###---]` -> `^ RELEASE TO SYNC [######]`
+ */
+@Composable
+fun AsciiPullToRefreshBox(
+    isRefreshing: Boolean,
+    onRefresh: () -> Unit,
+    modifier: Modifier = Modifier,
+    content: @Composable () -> Unit
+) {
+    val palette = LocalPtsPalette.current
+    val density = LocalDensity.current
+    val haptic = LocalHapticFeedback.current
+    val thresholdPx = remember(density) { with(density) { 68.dp.toPx() } }
+    val spinner = rememberAsciiSpinner(active = isRefreshing)
+
+    var pullPx by remember { mutableFloatStateOf(0f) }
+    var triggeredHaptic by remember { mutableStateOf(false) }
+
+    val connection = remember(isRefreshing, thresholdPx, onRefresh) {
+        object : NestedScrollConnection {
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                if (source == NestedScrollSource.Drag && pullPx > 0f && available.y < 0f) {
+                    val consumed = available.y.coerceAtLeast(-pullPx)
+                    pullPx = (pullPx + consumed).coerceAtLeast(0f)
+                    if (pullPx < thresholdPx) triggeredHaptic = false
+                    return Offset(0f, consumed)
+                }
+                return Offset.Zero
+            }
+
+            override fun onPostScroll(
+                consumed: Offset,
+                available: Offset,
+                source: NestedScrollSource
+            ): Offset {
+                if (!isRefreshing && source == NestedScrollSource.Drag && available.y > 0f) {
+                    val next = (pullPx + available.y * 0.55f).coerceAtMost(thresholdPx * 1.45f)
+                    if (next >= thresholdPx && !triggeredHaptic) {
+                        triggeredHaptic = true
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    }
+                    pullPx = next
+                    return Offset(0f, available.y)
+                }
+                return Offset.Zero
+            }
+
+            override suspend fun onPreFling(available: Velocity): Velocity {
+                if (!isRefreshing && pullPx >= thresholdPx) {
+                    pullPx = 0f
+                    triggeredHaptic = false
+                    onRefresh()
+                } else {
+                    pullPx = 0f
+                    triggeredHaptic = false
+                }
+                return Velocity.Zero
+            }
+        }
+    }
+
+    Column(modifier = modifier.nestedScroll(connection)) {
+        if (pullPx > 8f || isRefreshing) {
+            val ratio = (pullPx / thresholdPx).coerceIn(0f, 1f)
+            val filled = (ratio * 6).roundToInt().coerceIn(0, 6)
+            val bar = "[" + "#".repeat(filled) + "-".repeat(6 - filled) + "]"
+            val label = when {
+                isRefreshing -> "[ $spinner SYNCING CATALOG... ]"
+                pullPx >= thresholdPx -> "^ RELEASE TO SYNC $bar"
+                else -> "v PULL TO SYNC $bar"
+            }
+            val color = when {
+                isRefreshing -> palette.green
+                pullPx >= thresholdPx -> palette.cyan
+                else -> palette.secondaryText
+            }
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(palette.surfaceLine.copy(alpha = 0.28f))
+                    .padding(vertical = 4.dp)
+            ) {
+                MonoText(
+                    text = label,
+                    color = color,
+                    fontSizeSp = 11,
+                    bold = true
+                )
+            }
+        }
+        Box(modifier = Modifier.weight(1f)) {
+            content()
+        }
+    }
+}
+
 @Composable
 fun CoverThumbnail(
     coverUrl: String,
@@ -175,69 +388,8 @@ fun CoverThumbnail(
     if (coverUrl.isNotBlank() && imageBitmap == null) {
         LaunchedEffect(coverUrl) {
             isLoading = true
-            val loaded = withContext(Dispatchers.IO) {
-                try {
-                    val cacheDir = File(context.cacheDir, "covers").apply { mkdirs() }
-                    val cacheFile = File(cacheDir, AudibleApiClient.cacheKeyHash(coverUrl) + ".jpg")
-
-                    if (cacheFile.exists() && cacheFile.length() > 0) {
-                        val bytes = cacheFile.readBytes()
-                        BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
-                    } else {
-                        val conn = (URL(coverUrl).openConnection() as HttpURLConnection).apply {
-                            connectTimeout = 8_000
-                            readTimeout = 8_000
-                            setRequestProperty("User-Agent", "NocturneTXT/${BuildConfig.VERSION_NAME} (Android)")
-                        }
-                        try {
-                            if (conn.responseCode in 200..299) {
-                                val rawBytes = conn.inputStream.readBytes()
-                                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                                BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, bounds)
-                                var sampleSize = 1
-                                val minOrig = minOf(bounds.outWidth, bounds.outHeight)
-                                while (minOrig > 0 && (minOrig / sampleSize) >= 360) {
-                                    sampleSize *= 2
-                                }
-                                val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
-                                val decoded = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, decodeOpts)
-                                if (decoded != null) {
-                                    val w = decoded.width.coerceAtLeast(1)
-                                    val h = decoded.height.coerceAtLeast(1)
-                                    val minDim = minOf(w, h)
-                                    val maxDim = maxOf(w, h)
-                                    val scale = when {
-                                        minDim > 180 -> minOf(180f / minDim.toFloat(), 360f / maxDim.toFloat())
-                                        maxDim > 360 -> 360f / maxDim.toFloat()
-                                        else -> 1f
-                                    }
-                                    val scaled = if (scale < 1f) {
-                                        val targetW = (w * scale).roundToInt().coerceAtLeast(1)
-                                        val targetH = (h * scale).roundToInt().coerceAtLeast(1)
-                                        Bitmap.createScaledBitmap(decoded, targetW, targetH, true).also {
-                                            if (it !== decoded) decoded.recycle()
-                                        }
-                                    } else {
-                                        decoded
-                                    }
-                                    runCatching {
-                                        val out = ByteArrayOutputStream()
-                                        scaled.compress(Bitmap.CompressFormat.JPEG, 85, out)
-                                        cacheFile.writeBytes(out.toByteArray())
-                                    }
-                                    scaled.asImageBitmap()
-                                } else null
-                            } else null
-                        } finally {
-                            conn.disconnect()
-                        }
-                    }
-                } catch (_: Exception) {
-                    null
-                }
-            }
+            val loaded = ThumbnailCache.loadOrFetch(context, coverUrl)
             if (loaded != null) {
-                ThumbnailCache.memory.put(coverUrl, loaded)
                 imageBitmap = loaded
             }
             isLoading = false
@@ -250,6 +402,7 @@ fun CoverThumbnail(
             .size(sizeDp)
             .background(palette.surfaceLine.copy(alpha = 0.35f))
             .border(1.dp, borderColor)
+            .clearAndSetSemantics {}
     ) {
         val bmp = imageBitmap
         if (bmp != null) {
@@ -287,7 +440,7 @@ fun AsciiFieldRow(
     val palette = LocalPtsPalette.current
     val paddedTag = tag.uppercase().take(3).padEnd(3, ' ')
     val annotated = buildAnnotatedString {
-        withStyle(SpanStyle(color = palette.comment, fontWeight = FontWeight.Normal)) {
+        withStyle(SpanStyle(color = palette.secondaryText, fontWeight = FontWeight.Normal)) {
             append("$paddedTag: ")
         }
         withStyle(SpanStyle(color = valueColor, fontWeight = FontWeight.Normal)) {
@@ -320,6 +473,10 @@ fun AsciiSectionHeader(
             .fillMaxWidth()
             .background(palette.background)
             .padding(vertical = 4.dp)
+            .clearAndSetSemantics {
+                heading()
+                contentDescription = title
+            }
     ) {
         val cols = rememberAsciiCols(fontSizeSp = 12, bold = true)
         val clean = title.uppercase().trim()
@@ -349,7 +506,7 @@ fun AsciiSectionHeader(
 
 /**
  * Full-width column-measured ASCII character rule (`- - - - - -`)
- * with crisp visibility in both Dracula dark and Alucard light modes.
+ * invisible to TalkBack screen readers.
  */
 @Composable
 fun AsciiRule(
@@ -357,7 +514,11 @@ fun AsciiRule(
     color: Color = LocalPtsPalette.current.comment.copy(alpha = 0.55f),
     modifier: Modifier = Modifier
 ) {
-    BoxWithConstraints(modifier = modifier.fillMaxWidth()) {
+    BoxWithConstraints(
+        modifier = modifier
+            .fillMaxWidth()
+            .clearAndSetSemantics {}
+    ) {
         val cols = rememberAsciiCols(fontSizeSp = 11, bold = false)
         val safePattern = pattern.ifEmpty { "-" }
         val repeatTimes = (cols / safePattern.length).coerceAtLeast(1)
@@ -383,7 +544,7 @@ fun AsciiRule(
 fun AsciiLeaderRow(
     key: String,
     value: String,
-    keyColor: Color = LocalPtsPalette.current.comment,
+    keyColor: Color = LocalPtsPalette.current.secondaryText,
     valueColor: Color = LocalPtsPalette.current.foreground,
     fontSizeSp: Int = 12,
     boldValue: Boolean = true,
@@ -456,14 +617,14 @@ fun AsciiToggleRow(
     val isPressed by interactionSource.collectIsPressedAsState()
 
     val stateToken = if (checked) "[x] on " else "[ ] off"
-    val stateColor = if (checked) palette.green else palette.comment
+    val stateColor = if (checked) palette.green else palette.secondaryText
     val rowBg = if (isPressed) palette.surfaceLine.copy(alpha = 0.55f) else Color.Transparent
 
     BoxWithConstraints(
         contentAlignment = Alignment.CenterStart,
         modifier = modifier
             .fillMaxWidth()
-            .defaultMinSize(minHeight = 40.dp)
+            .defaultMinSize(minHeight = 46.dp)
             .background(rowBg)
             .clickable(
                 interactionSource = interactionSource,
@@ -474,7 +635,7 @@ fun AsciiToggleRow(
                     onToggle()
                 }
             )
-            .padding(vertical = 3.dp)
+            .padding(vertical = 4.dp)
             .clearAndSetSemantics {
                 contentDescription = "$label, ${if (checked) "on" else "off"}"
             }
@@ -517,7 +678,6 @@ fun AsciiToggleRow(
 /**
  * Full-width dotted-leader interactive action row for ASCII command sheets:
  * `Follow Series: The Last Horizon .......... [+]`
- * `Copy Release Details ..................... [>]`
  */
 @Composable
 fun AsciiActionRow(
@@ -541,7 +701,7 @@ fun AsciiActionRow(
         contentAlignment = Alignment.CenterStart,
         modifier = modifier
             .fillMaxWidth()
-            .defaultMinSize(minHeight = 42.dp)
+            .defaultMinSize(minHeight = 46.dp)
             .background(rowBg)
             .clickable(
                 enabled = enabled,
@@ -555,7 +715,7 @@ fun AsciiActionRow(
                     onClick()
                 }
             )
-            .padding(vertical = 3.dp)
+            .padding(vertical = 4.dp)
             .clearAndSetSemantics { contentDescription = label }
     ) {
         val cols = rememberAsciiCols(fontSizeSp = 12, bold = false)
@@ -573,7 +733,7 @@ fun AsciiActionRow(
         val annotated = buildAnnotatedString {
             withStyle(
                 SpanStyle(
-                    color = if (enabled) labelColor else palette.comment,
+                    color = if (enabled) labelColor else palette.secondaryText,
                     fontWeight = FontWeight.Normal
                 )
             ) {
@@ -615,14 +775,14 @@ fun AsciiRadioButton(
     val interactionSource = remember { MutableInteractionSource() }
     val isPressed by interactionSource.collectIsPressedAsState()
 
-    val ink = if (selected) activeColor else palette.comment
+    val ink = if (selected) activeColor else palette.secondaryText
     val prefix = if (selected) "(*)" else "( )"
     val text = "$prefix $label"
 
     Box(
         contentAlignment = Alignment.CenterStart,
         modifier = modifier
-            .defaultMinSize(minHeight = 38.dp)
+            .defaultMinSize(minHeight = 42.dp)
             .background(if (isPressed) ink else Color.Transparent)
             .clickable(
                 interactionSource = interactionSource,
@@ -674,7 +834,7 @@ fun AsciiInvertButton(
     Box(
         contentAlignment = Alignment.Center,
         modifier = modifier
-            .defaultMinSize(minHeight = 36.dp)
+            .defaultMinSize(minHeight = 40.dp)
             .background(bgColor)
             .clickable(
                 interactionSource = interactionSource,
@@ -722,6 +882,7 @@ fun AsciiTextField(
         verticalAlignment = Alignment.CenterVertically,
         modifier = modifier
             .fillMaxWidth()
+            .defaultMinSize(minHeight = 44.dp)
             .background(palette.surfaceLine.copy(alpha = 0.25f))
             .border(1.dp, borderColor)
             .padding(horizontal = 10.dp, vertical = 9.dp)
@@ -731,8 +892,9 @@ fun AsciiTextField(
             fontFamily = FontFamily.Monospace,
             fontSize = 14.sp,
             fontWeight = FontWeight.Bold,
-            color = if (isFocused) palette.cyan else palette.comment,
-            style = TextStyle(fontFeatureSettings = MONO_FONT_FEATURES)
+            color = if (isFocused) palette.cyan else palette.secondaryText,
+            style = TextStyle(fontFeatureSettings = MONO_FONT_FEATURES),
+            modifier = Modifier.clearAndSetSemantics {}
         )
         Box(modifier = Modifier.weight(1f)) {
             if (value.isEmpty() && placeholder.isNotEmpty()) {
@@ -740,7 +902,7 @@ fun AsciiTextField(
                     text = placeholder,
                     fontFamily = FontFamily.Monospace,
                     fontSize = 13.sp,
-                    color = palette.comment.copy(alpha = 0.75f),
+                    color = palette.secondaryText.copy(alpha = 0.85f),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     style = TextStyle(fontFeatureSettings = MONO_FONT_FEATURES)
@@ -774,7 +936,7 @@ fun AsciiTextField(
                 fontFamily = FontFamily.Monospace,
                 fontSize = 12.sp,
                 fontWeight = FontWeight.Bold,
-                color = palette.comment,
+                color = palette.secondaryText,
                 style = TextStyle(fontFeatureSettings = MONO_FONT_FEATURES),
                 modifier = Modifier
                     .clickable(
@@ -784,7 +946,7 @@ fun AsciiTextField(
                             onValueChange("")
                         }
                     )
-                    .padding(horizontal = 4.dp, vertical = 2.dp)
+                    .padding(horizontal = 6.dp, vertical = 4.dp)
                     .clearAndSetSemantics { contentDescription = "Clear input" }
             )
         }
@@ -793,7 +955,7 @@ fun AsciiTextField(
 
 /**
  * Single-frame ASCII box (`+---[ HEADER ]---+` top border, crisp aligned vertical side rails,
- * and `+----------------+` bottom border).
+ * and `+----------------+` bottom border) with clean screen-reader semantics.
  */
 @Composable
 fun AsciiBox(
@@ -835,7 +997,7 @@ fun AsciiBox(
             if (!headerLabel.isNullOrBlank()) {
                 val cleanHeader = headerLabel.trim()
                 val badgeToken = trailingHeaderBadge?.trim()?.takeIf { it.isNotEmpty() }?.let { "[$it]" }
-                val suffixLen = if (badgeToken != null) badgeToken.length + 2 else 1 // "[$b]-+" vs "+"
+                val suffixLen = if (badgeToken != null) badgeToken.length + 2 else 1
                 val maxHeaderLen = (cols - 10 - suffixLen).coerceAtLeast(6)
                 val displayHeader = if (cleanHeader.length > maxHeaderLen) {
                     cleanHeader.take((maxHeaderLen - 2).coerceAtLeast(4)) + ".."
@@ -855,7 +1017,7 @@ fun AsciiBox(
                         append("-".repeat(dashRightCount))
                     }
                     if (badgeToken != null) {
-                        withStyle(SpanStyle(color = palette.comment, fontWeight = FontWeight.Bold)) {
+                        withStyle(SpanStyle(color = palette.secondaryText, fontWeight = FontWeight.Bold)) {
                             append(badgeToken)
                         }
                         withStyle(SpanStyle(color = borderColor, fontWeight = FontWeight.Bold)) {
@@ -877,7 +1039,10 @@ fun AsciiBox(
                     style = TextStyle(
                         fontFeatureSettings = MONO_FONT_FEATURES,
                         lineHeight = 14.sp
-                    )
+                    ),
+                    modifier = Modifier.clearAndSetSemantics {
+                        contentDescription = cleanHeader
+                    }
                 )
             } else {
                 Text(
@@ -892,7 +1057,8 @@ fun AsciiBox(
                     style = TextStyle(
                         fontFeatureSettings = MONO_FONT_FEATURES,
                         lineHeight = 14.sp
-                    )
+                    ),
+                    modifier = Modifier.clearAndSetSemantics {}
                 )
             }
 
@@ -940,7 +1106,8 @@ fun AsciiBox(
                 style = TextStyle(
                     fontFeatureSettings = MONO_FONT_FEATURES,
                     lineHeight = 14.sp
-                )
+                ),
+                modifier = Modifier.clearAndSetSemantics {}
             )
         }
     }
@@ -973,7 +1140,7 @@ fun BracketButton(
     Box(
         contentAlignment = Alignment.Center,
         modifier = modifier
-            .defaultMinSize(minWidth = 38.dp, minHeight = 38.dp)
+            .defaultMinSize(minWidth = 42.dp, minHeight = 42.dp)
             .background(if (isPressed) ink else Color.Transparent)
             .clickable(
                 interactionSource = interactionSource,

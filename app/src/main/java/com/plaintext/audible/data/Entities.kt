@@ -77,7 +77,8 @@ data class ReleaseEntity(
     val abbMagnetUri: String = "",
     val notifiedAbbAvailable: Boolean = false,
     val notifiedDateShift: Boolean = false,
-    val notifiedNarratorAnnounced: Boolean = false
+    val notifiedNarratorAnnounced: Boolean = false,
+    val lastSyncedEpochMs: Long = 0L
 )
 
 @Immutable

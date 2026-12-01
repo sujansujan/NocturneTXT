@@ -8,3 +8,14 @@
 .externalNativeBuild
 .cxx
 local.properties
+
+# Keystores, signing secrets, and built binaries (never commit)
+*.jks
+*.keystore
+*.p12
+*.pem
+keystore.properties
+signing.properties
+*.apk
+*.aab
+*.sha256

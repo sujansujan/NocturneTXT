@@ -4,6 +4,10 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 object BackupManager {
+    private val KNOWN_SCHEMA_KEYS = setOf(
+        "version", "prefs", "trackedItems", "dndRules", "readBooks", "pinnedReleases"
+    )
+
     suspend fun exportJson(repo: ReleaseRepository): String {
         val root = JSONObject()
         val prefs = repo.getPrefs()
@@ -20,6 +24,7 @@ object BackupManager {
             put("notifyHour", prefs.notifyHour)
             put("notifyMinute", prefs.notifyMinute)
             put("marketplaceCode", prefs.marketplaceCode)
+            put("abbMirrorUrl", prefs.abbMirrorUrl)
         })
 
         val trackedArr = JSONArray()
@@ -77,8 +82,23 @@ object BackupManager {
         return root.toString(2)
     }
 
-    suspend fun importJson(repo: ReleaseRepository, rawJson: String) {
+    suspend fun importJson(
+        repo: ReleaseRepository,
+        rawJson: String,
+        replaceExisting: Boolean = false
+    ) {
         val root = JSONObject(rawJson)
+        val hasKnownKey = KNOWN_SCHEMA_KEYS.any { root.has(it) }
+        require(hasKnownKey) { "Not a valid NocturneTXT backup file" }
+
+        if (replaceExisting) {
+            repo.dao.clearAllTrackedItems()
+            repo.dao.clearAllDndRules()
+            repo.dao.clearAllReadBooks()
+            repo.dao.clearAllPinnedReleases()
+            repo.dao.clearAllReleases()
+        }
+
         root.optJSONObject("prefs")?.let { p ->
             val themeCode = p.optString("themeModeCode", "").ifBlank {
                 if (p.has("isDarkTheme")) {
@@ -98,7 +118,8 @@ object BackupManager {
                     themeModeCode = themeCode,
                     notifyHour = p.optInt("notifyHour", 9).coerceIn(0, 23),
                     notifyMinute = p.optInt("notifyMinute", 0).coerceIn(0, 59),
-                    marketplaceCode = p.optString("marketplaceCode", "US")
+                    marketplaceCode = p.optString("marketplaceCode", "US"),
+                    abbMirrorUrl = p.optString("abbMirrorUrl", "")
                 )
             )
         }
@@ -109,12 +130,14 @@ object BackupManager {
                 val type = runCatching { TrackType.valueOf(o.optString("type")) }.getOrNull() ?: continue
                 val query = o.optString("queryValue", "").trim()
                 if (query.isBlank()) continue
+                // Skip blocking portrait HTTP calls during bulk restore; subsequent sync populates missing portraits concurrently
                 repo.addTrackedItemUnique(
                     type = type,
                     rawQuery = query,
                     lastReadSequence = o.optInt("lastReadSequence", 0).coerceAtLeast(0),
                     initialThumbnailUrl = o.optString("thumbnailUrl", ""),
-                    externalId = o.optString("externalId", "").ifBlank { null }
+                    externalId = o.optString("externalId", "").ifBlank { null },
+                    skipNetworkPortrait = true
                 )
             }
         }
