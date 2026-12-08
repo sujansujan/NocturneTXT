@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.provider.CalendarContract
+import android.content.pm.PackageManager
 import com.plaintext.audible.data.AudibleApiClient
 import com.plaintext.audible.data.ReleaseEntity
 import java.net.URLEncoder
@@ -22,6 +23,51 @@ internal fun cleanDisplayTitle(rawTitle: String): String {
 }
 
 internal object IntentActions {
+    const val AUDPLAYBOOKS_PACKAGE = "com.sujansujan.audplaybooks"
+    const val ACTION_AUDPLAYBOOKS_AUTO_DOWNLOAD =
+        "com.sujansujan.audplaybooks.ACTION_AUTO_DOWNLOAD_MAGNET"
+
+    fun isAudPlayBooksInstalled(context: Context): Boolean =
+        runCatching {
+            @Suppress("DEPRECATION")
+            context.packageManager.getPackageInfo(AUDPLAYBOOKS_PACKAGE, PackageManager.GET_ACTIVITIES)
+        }.isSuccess
+
+    fun sendMagnetToAudPlayBooks(
+        context: Context,
+        rel: ReleaseEntity,
+        forceCellular: Boolean = false,
+        onStatus: ((String, Boolean) -> Unit)? = null
+    ): Boolean {
+        if (!rel.abbMagnetUri.startsWith("magnet:", ignoreCase = true)) {
+            onStatus?.invoke("WARN: NO MAGNET URI FOUND", true)
+            return false
+        }
+        if (!isAudPlayBooksInstalled(context)) {
+            onStatus?.invoke("WARN: AUDPLAYBOOKS NOT INSTALLED", true)
+            return false
+        }
+        val intent = Intent(ACTION_AUDPLAYBOOKS_AUTO_DOWNLOAD).apply {
+            setPackage(AUDPLAYBOOKS_PACKAGE)
+            addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES)
+            putExtra("magnet_uri", rel.abbMagnetUri)
+            putExtra("title", cleanDisplayTitle(rel.title))
+            putExtra("authors", rel.authors)
+            putExtra("narrators", rel.narrators)
+            putExtra("cover_url", rel.coverUrl)
+            putExtra("asin", rel.asin)
+            putExtra("force_cellular", forceCellular)
+        }
+        return runCatching {
+            context.sendBroadcast(intent)
+            onStatus?.invoke("OK: SENT TO AUDPLAYBOOKS", false)
+            true
+        }.getOrElse {
+            onStatus?.invoke("WARN: FAILED TO SEND TO AUDPLAYBOOKS", true)
+            false
+        }
+    }
+
     fun openExternalUrl(
         context: Context,
         url: String,

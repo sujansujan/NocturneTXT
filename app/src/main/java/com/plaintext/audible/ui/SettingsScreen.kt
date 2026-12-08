@@ -7,6 +7,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.input.ImeAction
@@ -34,10 +35,12 @@ internal fun SettingsAndBackupView(
     onExportReadCsv: () -> Unit
 ) {
     val palette = LocalPtsPalette.current
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
     val abbSpinner = rememberAsciiSpinner(active = isCheckingAbbBatch)
+    val audPlayBooksInstalled = remember { IntentActions.isAudPlayBooksInstalled(context) }
 
     var cacheStats by remember { mutableStateOf(CacheStats(0, 0L)) }
     var mirrorDraft by remember(prefs.abbMirrorUrl) { mutableStateOf(prefs.abbMirrorUrl) }
@@ -113,6 +116,19 @@ internal fun SettingsAndBackupView(
                     label = "Daily AudioBookBay Check",
                     checked = prefs.checkAbbDaily,
                     onToggle = { onUpdatePrefs(prefs.copy(checkAbbDaily = !prefs.checkAbbDaily)) }
+                )
+                AsciiToggleRow(
+                    label = if (audPlayBooksInstalled) "Auto-send Magnets -> AudPlayBooks (Detected)"
+                    else "Auto-send Magnets -> AudPlayBooks",
+                    checked = prefs.autoSendToAudPlayBooks,
+                    onToggle = {
+                        val next = !prefs.autoSendToAudPlayBooks
+                        onUpdatePrefs(prefs.copy(autoSendToAudPlayBooks = next))
+                        onPostStatus(
+                            if (next) "AUTO-SEND -> AUDPLAYBOOKS ON" else "AUTO-SEND -> OFF",
+                            false
+                        )
+                    }
                 )
             }
         }

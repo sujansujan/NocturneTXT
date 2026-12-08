@@ -10,6 +10,7 @@ import androidx.core.app.NotificationCompat
 import androidx.work.*
 import com.plaintext.audible.data.ReleaseEntity
 import com.plaintext.audible.data.ReleaseRepository
+import com.plaintext.audible.ui.IntentActions
 import com.plaintext.audible.widget.NocturneWidgetProvider
 import java.net.URLEncoder
 import java.time.Duration
@@ -106,12 +107,21 @@ class ReleaseCheckWorker(
             }
 
             if (rel.abbAvailable && !rel.notifiedAbbAvailable) {
+                val autoSent = rel.abbMagnetUri.startsWith("magnet:", ignoreCase = true) &&
+                    repo.getPrefs().autoSendToAudPlayBooks &&
+                    IntentActions.sendMagnetToAudPlayBooks(applicationContext, rel, forceCellular = false)
+                val body = if (autoSent) {
+                    "Auto-sent magnet to AudPlayBooks | By ${rel.authors}"
+                } else {
+                    null
+                }
                 sendReleaseNotification(
                     rel = rel,
                     domain = domain,
                     channelId = CHANNEL_ABB,
                     tag = "[ON ABB]",
                     targetUrl = rel.abbPostUrl.ifBlank { null },
+                    customBody = body,
                     includeMarkReadAction = true
                 )
                 repo.dao.updateAbbNotifiedFlag(rel.asin, notified = true)

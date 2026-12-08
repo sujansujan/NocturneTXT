@@ -446,6 +446,15 @@ fun TrackerScreen(
                             pinnedAuthor = sheetRelease.authors.split(",").firstOrNull()?.trim().orEmpty()
                         )
                     },
+                    onSendToAudPlayBooks = {
+                        IntentActions.sendMagnetToAudPlayBooks(
+                            context = context,
+                            rel = sheetRelease,
+                            forceCellular = true,
+                            onStatus = vm::postStatus
+                        )
+                        vm.closeActionSheet()
+                    },
                     onOpenOrCopyMagnet = {
                         IntentActions.openOrCopyMagnet(context, sheetRelease.abbMagnetUri, vm::postStatus)
                         vm.closeActionSheet()

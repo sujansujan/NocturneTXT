@@ -24,6 +24,7 @@ internal fun ReleaseActionSheet(
     onTogglePin: () -> Unit,
     onQuickTrack: (TrackType, String, String, String?) -> Unit,
     onOpenSeriesTimeline: () -> Unit,
+    onSendToAudPlayBooks: (() -> Unit)? = null,
     onOpenOrCopyMagnet: () -> Unit,
     onCopyRelease: () -> Unit,
     onExportCalendar: () -> Unit,
@@ -155,6 +156,15 @@ internal fun ReleaseActionSheet(
                 Spacer(modifier = Modifier.height(2.dp))
 
                 if (rel.abbMagnetUri.startsWith("magnet:")) {
+                    if (onSendToAudPlayBooks != null) {
+                        AsciiActionRow(
+                            label = "Send to AudPlayBooks",
+                            token = "[>]",
+                            labelColor = palette.purple,
+                            tokenColor = palette.purple,
+                            onClick = onSendToAudPlayBooks
+                        )
+                    }
                     AsciiActionRow(
                         label = "Open / Copy ABB Magnet",
                         token = "[>]",

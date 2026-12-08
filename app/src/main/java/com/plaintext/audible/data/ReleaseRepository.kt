@@ -3,6 +3,7 @@ package com.plaintext.audible.data
 import android.content.Context
 import android.content.SharedPreferences
 import androidx.compose.runtime.Immutable
+import com.plaintext.audible.ui.IntentActions
 import com.plaintext.audible.widget.NocturneWidgetProvider
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -92,6 +93,7 @@ data class FilterPrefs(
     val hideReissues: Boolean = true,
     val alwaysShowCardActions: Boolean = false,
     val checkAbbDaily: Boolean = true,
+    val autoSendToAudPlayBooks: Boolean = true,
     val hideCoverArt: Boolean = false,
     val themeModeCode: String = "SYSTEM",
     val notifyHour: Int = 9,
@@ -463,6 +465,7 @@ class ReleaseRepository private constructor(context: Context) {
         hideReissues = prefs.getBoolean("hide_reissues", true),
         alwaysShowCardActions = prefs.getBoolean("always_show_card_actions", false),
         checkAbbDaily = prefs.getBoolean("check_abb_daily", true),
+        autoSendToAudPlayBooks = prefs.getBoolean("auto_send_audplaybooks", true),
         hideCoverArt = prefs.getBoolean("hide_cover_art", false),
         themeModeCode = prefs.getString("theme_mode", "SYSTEM") ?: "SYSTEM",
         notifyHour = prefs.getInt("notify_hour", 9).coerceIn(0, 23),
@@ -486,6 +489,7 @@ class ReleaseRepository private constructor(context: Context) {
             .putBoolean("hide_reissues", sanitized.hideReissues)
             .putBoolean("always_show_card_actions", sanitized.alwaysShowCardActions)
             .putBoolean("check_abb_daily", sanitized.checkAbbDaily)
+            .putBoolean("auto_send_audplaybooks", sanitized.autoSendToAudPlayBooks)
             .putBoolean("hide_cover_art", sanitized.hideCoverArt)
             .putString("theme_mode", sanitized.themeModeCode)
             .putInt("notify_hour", sanitized.notifyHour)
@@ -712,6 +716,19 @@ class ReleaseRepository private constructor(context: Context) {
                             postUrl = match.postUrl,
                             magnetUri = match.magnetUri
                         )
+                        if (filterPrefs.autoSendToAudPlayBooks &&
+                            match.magnetUri.startsWith("magnet:", ignoreCase = true)
+                        ) {
+                            IntentActions.sendMagnetToAudPlayBooks(
+                                context = appContext,
+                                rel = rel.copy(
+                                    abbAvailable = true,
+                                    abbPostUrl = match.postUrl,
+                                    abbMagnetUri = match.magnetUri
+                                ),
+                                forceCellular = false
+                            )
+                        }
                     }
                 }
                 persistWorkingAbbMirror()
