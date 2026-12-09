@@ -281,6 +281,29 @@ class ReleaseRepository private constructor(context: Context) {
                 prod.authors.any { it.contains("Full Cast", ignoreCase = true) }
         }
 
+        fun matchesExternalBook(
+            relTitle: String,
+            relAuthors: String,
+            targetTitle: String,
+            targetAuthors: String,
+        ): Boolean {
+            fun norm(raw: String): String = raw
+                .lowercase(Locale.US)
+                .replace(Regex("""[^a-z0-9\s]"""), " ")
+                .replace(Regex("""\s+"""), " ")
+                .trim()
+            val relT = norm(relTitle)
+            val tgtT = norm(targetTitle)
+            if (relT.isEmpty() || tgtT.isEmpty()) return false
+            val titleMatch = relT == tgtT ||
+                (relT.length >= 6 && tgtT.length >= 6 && (relT.contains(tgtT) || tgtT.contains(relT)))
+            if (!titleMatch) return false
+            val relATokens = norm(relAuthors).split(" ").filter { it.length >= 3 }.toSet()
+            val tgtATokens = norm(targetAuthors).split(" ").filter { it.length >= 3 }.toSet()
+            if (relATokens.isEmpty() || tgtATokens.isEmpty()) return true
+            return relATokens.any { it in tgtATokens }
+        }
+
         /**
          * Matches a release against the `/` local filter query, supporting optional power-user prefixes:
          * `nar:<name>`, `aut:<name>`, `ser:<name>`, `>20h`, `<10h`, `tba`, `abb`, `pin`
@@ -1149,6 +1172,17 @@ class ReleaseRepository private constructor(context: Context) {
     suspend fun markReleaseReadByAsin(asin: String): Boolean {
         val rel = dao.findReleaseByAsin(asin) ?: return false
         markReleaseRead(rel)
+        return true
+    }
+
+    suspend fun markReleaseReadExternal(asin: String, title: String, authors: String): Boolean {
+        val byAsin = asin.trim().takeIf { it.isNotEmpty() }?.let { dao.findReleaseByAsin(it) }
+        val target = byAsin ?: title.trim().takeIf { it.isNotEmpty() }?.let { cleanTitle ->
+            dao.getAllReleases().firstOrNull { rel ->
+                matchesExternalBook(rel.title, rel.authors, cleanTitle, authors)
+            }
+        } ?: return false
+        markReleaseRead(target)
         return true
     }
 

@@ -208,4 +208,32 @@ class ReleaseRepositoryLogicTest {
 
         assertTrue(ReleaseRepository.isProductReissue(futureReissue, history, cutoff, hideDramatized = false))
     }
+
+    @Test
+    fun externalMarkReadMatching_handlesExactContainedAndAuthorDisambiguation() {
+        assertTrue(
+            ReleaseRepository.matchesExternalBook(
+                relTitle = "Book 13: Divine Apostasy — A LitRPG Adventure",
+                relAuthors = "A.F. Kay",
+                targetTitle = "Book 13 Divine Apostasy",
+                targetAuthors = "A.F. Kay",
+            ),
+        )
+        assertFalse(
+            ReleaseRepository.matchesExternalBook(
+                relTitle = "Book 13: Divine Apostasy",
+                relAuthors = "A.F. Kay",
+                targetTitle = "Book 13: Divine Apostasy",
+                targetAuthors = "Someone Else",
+            ),
+        )
+        assertTrue(
+            ReleaseRepository.matchesExternalBook(
+                relTitle = "Short Title",
+                relAuthors = "Author One",
+                targetTitle = "Short Title",
+                targetAuthors = "",
+            ),
+        )
+    }
 }

@@ -39,6 +39,14 @@
             android:exported="false" />
 
         <receiver
+            android:name=".worker.ExternalMarkReadReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.plaintext.audible.ACTION_EXTERNAL_MARK_READ" />
+            </intent-filter>
+        </receiver>
+
+        <receiver
             android:name=".worker.BootRescheduleReceiver"
             android:exported="false">
             <intent-filter>

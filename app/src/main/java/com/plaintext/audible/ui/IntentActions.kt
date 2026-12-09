@@ -56,6 +56,7 @@ internal object IntentActions {
             putExtra("narrators", rel.narrators)
             putExtra("cover_url", rel.coverUrl)
             putExtra("asin", rel.asin)
+            putExtra("abb_mirror", AudibleApiClient.activeAbbMirrors().firstOrNull().orEmpty())
             putExtra("force_cellular", forceCellular)
         }
         return runCatching {
