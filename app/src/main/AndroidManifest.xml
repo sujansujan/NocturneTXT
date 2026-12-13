@@ -43,8 +43,14 @@
             android:exported="true">
             <intent-filter>
                 <action android:name="com.plaintext.audible.ACTION_EXTERNAL_MARK_READ" />
+                <action android:name="com.plaintext.audible.ACTION_MAGNET_ACK" />
             </intent-filter>
         </receiver>
+
+        <provider
+            android:name=".provider.MagnetOutboxProvider"
+            android:authorities="com.plaintext.audible.magnets"
+            android:exported="true" />
 
         <receiver
             android:name=".worker.BootRescheduleReceiver"

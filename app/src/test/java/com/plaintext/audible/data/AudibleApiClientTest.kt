@@ -147,4 +147,34 @@ class AudibleApiClientTest {
             )
         )
     }
+
+    @Test
+    fun extractTrackersFromAbbHtml_and_buildMagnetUri_includeScrapedAndFallbackTrackers() {
+        val sampleHtml = """
+            <table>
+              <tr><td>Tracker:</td><td>udp://custom.abb.tracker:6969/announce</td></tr>
+              <tr><td>Tracker:</td><td>https://backup.tracker.org:443/announce</td></tr>
+              <tr><td>Info Hash:</td><td>ABCDEF0123456789ABCDEF0123456789ABCDEF01</td></tr>
+            </table>
+        """.trimIndent()
+
+        val trackers = AudibleApiClient.extractTrackersFromAbbHtml(sampleHtml)
+        assertEquals(
+            listOf(
+                "udp://custom.abb.tracker:6969/announce",
+                "https://backup.tracker.org:443/announce",
+            ),
+            trackers,
+        )
+
+        val magnet = AudibleApiClient.buildMagnetUri(
+            hash = "ABCDEF0123456789ABCDEF0123456789ABCDEF01",
+            displayName = "Test Book - Author",
+            scrapedTrackers = trackers,
+        )
+        assertTrue(magnet.startsWith("magnet:?xt=urn:btih:abcdef0123456789abcdef0123456789abcdef01"))
+        assertTrue(magnet.contains("&dn=Test+Book+-+Author"))
+        assertTrue(magnet.contains("&tr=udp%3A%2F%2Fcustom.abb.tracker%3A6969%2Fannounce"))
+        assertTrue(magnet.contains("&tr=udp%3A%2F%2Ftracker.opentrackr.org%3A1337%2Fannounce"))
+    }
 }

@@ -684,6 +684,19 @@ class ReleaseRepository private constructor(context: Context) {
                     postUrl = match.postUrl,
                     magnetUri = match.magnetUri
                 )
+                if (getPrefs().autoSendToAudPlayBooks &&
+                    match.magnetUri.startsWith("magnet:", ignoreCase = true)
+                ) {
+                    IntentActions.sendMagnetToAudPlayBooks(
+                        context = appContext,
+                        rel = rel.copy(
+                            abbAvailable = true,
+                            abbPostUrl = match.postUrl,
+                            abbMagnetUri = match.magnetUri,
+                        ),
+                        forceCellular = false,
+                    )
+                }
             }
             match.available
         }
@@ -691,11 +704,15 @@ class ReleaseRepository private constructor(context: Context) {
 
     suspend fun checkPendingAbbReleases(forceAbbCheck: Boolean = false): List<ReleaseEntity> {
         val filterPrefs = getPrefs()
-        if (!forceAbbCheck && !filterPrefs.checkAbbDaily) return dao.getAllReleases()
+        if (!forceAbbCheck && !filterPrefs.checkAbbDaily) {
+            repushUnackedMagnetsToAudPlayBooks()
+            return dao.getAllReleases()
+        }
 
         val nowMs = System.currentTimeMillis()
         val lastAbbCheckMs = prefs.getLong("last_abb_check_ms", 0L)
         if (!forceAbbCheck && (nowMs - lastAbbCheckMs) < ABB_DAILY_INTERVAL_MS) {
+            repushUnackedMagnetsToAudPlayBooks()
             return dao.getAllReleases()
         }
 
@@ -704,7 +721,17 @@ class ReleaseRepository private constructor(context: Context) {
         val readGroupKeys = readBooks.mapNotNull { it.groupKey.takeIf { gk -> gk.isNotBlank() } }.toSet()
 
         val todayIso = LocalDate.now().toString()
-        val candidates = dao.getAllReleases()
+        val allReleases = dao.getAllReleases()
+
+        // 1. Backfill magnets for previously matched ABB posts whose magnet fetch failed
+        val missingMagnets = allReleases.filter { rel ->
+            rel.abbAvailable &&
+                rel.abbMagnetUri.isBlank() &&
+                rel.abbPostUrl.isNotBlank() &&
+                !isReleaseRead(rel, readAsins, readGroupKeys)
+        }
+
+        val candidates = allReleases
             .filter { rel ->
                 !rel.abbAvailable &&
                     rel.releaseDateIso != "TBA" &&
@@ -713,15 +740,32 @@ class ReleaseRepository private constructor(context: Context) {
             }
             .sortedByDescending { it.releaseDateIso }
 
-        if (candidates.isEmpty()) {
+        if (candidates.isEmpty() && missingMagnets.isEmpty()) {
             prefs.edit().putLong("last_abb_check_ms", nowMs).apply()
-            return dao.getAllReleases()
+            repushUnackedMagnetsToAudPlayBooks()
+            return allReleases
         }
 
         abbSemaphore.withPermit {
             _isCheckingAbb.value = true
             try {
-                for ((index, rel) in candidates.take(10).withIndex()) {
+                for ((index, rel) in missingMagnets.take(10).withIndex()) {
+                    if (index > 0) delay(900L)
+                    val magnet = AudibleApiClient.fetchAbbMagnetFromPostUrl(
+                        postUrl = rel.abbPostUrl,
+                        displayName = "${rel.title} - ${rel.authors.substringBefore(',').trim()}",
+                    )
+                    if (magnet.startsWith("magnet:", ignoreCase = true)) {
+                        dao.updateAbbAvailability(
+                            asin = rel.asin,
+                            available = true,
+                            postUrl = rel.abbPostUrl,
+                            magnetUri = magnet,
+                        )
+                    }
+                }
+
+                for ((index, rel) in candidates.take(20).withIndex()) {
                     if (index > 0) {
                         delay(1400L)
                     }
@@ -761,7 +805,29 @@ class ReleaseRepository private constructor(context: Context) {
         }
 
         prefs.edit().putLong("last_abb_check_ms", nowMs).apply()
+        repushUnackedMagnetsToAudPlayBooks()
         return dao.getAllReleases()
+    }
+
+    suspend fun repushUnackedMagnetsToAudPlayBooks(): Int {
+        val filterPrefs = getPrefs()
+        if (!filterPrefs.autoSendToAudPlayBooks) return 0
+        if (!IntentActions.isAudPlayBooksInstalled(appContext)) return 0
+
+        val readBooks = dao.getAllReadBooks()
+        val readAsins = readBooks.map { it.asin.lowercase(Locale.US) }.toSet()
+        val readGroupKeys = readBooks.mapNotNull { it.groupKey.takeIf { gk -> gk.isNotBlank() } }.toSet()
+
+        var pushed = 0
+        for (rel in dao.getAllReleases()) {
+            if (!rel.abbAvailable || !rel.abbMagnetUri.startsWith("magnet:", ignoreCase = true)) continue
+            if (isReleaseRead(rel, readAsins, readGroupKeys)) continue
+            if (AudPlayBooksHandoffStore.isAcked(appContext, rel.asin, rel.abbMagnetUri)) continue
+            if (IntentActions.sendMagnetToAudPlayBooks(appContext, rel, forceCellular = false)) {
+                pushed++
+            }
+        }
+        return pushed
     }
 
     suspend fun runManualAbbCheck(): Int {

@@ -128,6 +128,7 @@ class ReleaseCheckWorker(
             }
         }
 
+        runCatching { repo.repushUnackedMagnetsToAudPlayBooks() }
         runCatching { NocturneWidgetProvider.refreshAll(applicationContext) }
         return Result.success()
     }

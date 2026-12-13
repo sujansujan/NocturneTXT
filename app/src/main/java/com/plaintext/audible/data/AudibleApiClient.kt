@@ -537,8 +537,12 @@ object AudibleApiClient {
                                 ?: fallbackHashRegex.find(postHtml)?.groupValues?.getOrNull(1)
                                 ?: ""
                             if (hash.length == 40) {
-                                val dn = URLEncoder.encode("$coreTitle - $primaryAuthorFirst", "UTF-8")
-                                magnetUri = "magnet:?xt=urn:btih:${hash.lowercase(Locale.US)}&dn=$dn"
+                                val scrapedTrackers = extractTrackersFromAbbHtml(postHtml)
+                                magnetUri = buildMagnetUri(
+                                    hash = hash,
+                                    displayName = "$coreTitle - $primaryAuthorFirst",
+                                    scrapedTrackers = scrapedTrackers,
+                                )
                             }
                         }
 
@@ -557,6 +561,71 @@ object AudibleApiClient {
         }
 
         AbbMatchResult(false)
+    }
+
+    private val announceUrlRegex = Regex(
+        """(?:udp|https?)://[^\s<>"'`]+?(?::\d+)?/announce[^\s<>"'`]*""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    private val defaultAbbTrackers = listOf(
+        "udp://tracker.opentrackr.org:1337/announce",
+        "udp://open.stealth.si:80/announce",
+        "udp://tracker.torrent.eu.org:451/announce",
+        "udp://exodus.desync.com:6969/announce",
+        "udp://tracker.openbittorrent.com:6969/announce",
+        "udp://explodie.org:6969/announce",
+        "udp://tracker.tiny-vps.com:6969/announce",
+    )
+
+    internal fun extractTrackersFromAbbHtml(html: String): List<String> =
+        announceUrlRegex.findAll(html)
+            .map { it.value.trim().trimEnd(',', ';', '.', ')', ']', '"', '\'') }
+            .filter { it.length in 14..180 }
+            .distinct()
+            .take(12)
+            .toList()
+
+    internal fun buildMagnetUri(
+        hash: String,
+        displayName: String,
+        scrapedTrackers: List<String> = emptyList(),
+    ): String {
+        val cleanHash = hash.trim().lowercase(Locale.US)
+        val dn = URLEncoder.encode(displayName.ifBlank { cleanHash }, "UTF-8")
+        val trackers = (scrapedTrackers + defaultAbbTrackers)
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+            .take(16)
+        val trParams = trackers.joinToString("") { "&tr=" + URLEncoder.encode(it, "UTF-8") }
+        return "magnet:?xt=urn:btih:$cleanHash&dn=$dn$trParams"
+    }
+
+    suspend fun fetchAbbMagnetFromPostUrl(
+        postUrl: String,
+        displayName: String,
+    ): String = withContext(Dispatchers.IO) {
+        if (postUrl.isBlank()) return@withContext ""
+        val parsedUrl = runCatching { URL(postUrl) }.getOrNull() ?: return@withContext ""
+        val origin = "${parsedUrl.protocol}://${parsedUrl.host}"
+        val postHtml = executeGetWithRetry(
+            url = parsedUrl,
+            acceptHtml = true,
+            originUrl = origin,
+        ) ?: return@withContext ""
+
+        val infoHashRegex = Regex(
+            "Info\\s*Hash\\s*:?\\s*</t[dh]>\\s*<td[^>]*>\\s*([a-fA-F0-9]{40})\\s*</td>",
+            setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
+        )
+        val fallbackHashRegex = Regex("\\b([a-fA-F0-9]{40})\\b")
+        val hash = infoHashRegex.find(postHtml)?.groupValues?.getOrNull(1)
+            ?: fallbackHashRegex.find(postHtml)?.groupValues?.getOrNull(1)
+            ?: return@withContext ""
+        if (hash.length != 40) return@withContext ""
+        val trackers = extractTrackersFromAbbHtml(postHtml)
+        buildMagnetUri(hash = hash, displayName = displayName, scrapedTrackers = trackers)
     }
 
     suspend fun getCacheStats(): CacheStats = withContext(Dispatchers.IO) {

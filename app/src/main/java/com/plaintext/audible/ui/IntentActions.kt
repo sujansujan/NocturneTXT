@@ -2,13 +2,16 @@ package com.plaintext.audible.ui
 
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.provider.CalendarContract
 import android.content.pm.PackageManager
+import com.plaintext.audible.data.AudPlayBooksHandoffStore
 import com.plaintext.audible.data.AudibleApiClient
 import com.plaintext.audible.data.ReleaseEntity
+import com.plaintext.audible.provider.MagnetOutboxProvider
 import java.net.URLEncoder
 import java.time.LocalDate
 import java.time.ZoneOffset
@@ -24,6 +27,7 @@ internal fun cleanDisplayTitle(rawTitle: String): String {
 
 internal object IntentActions {
     const val AUDPLAYBOOKS_PACKAGE = "com.sujansujan.audplaybooks"
+    const val AUDPLAYBOOKS_RECEIVER = "com.example.myapplication.audiobooks.integration.NocturneBridgeReceiver"
     const val ACTION_AUDPLAYBOOKS_AUTO_DOWNLOAD =
         "com.sujansujan.audplaybooks.ACTION_AUTO_DOWNLOAD_MAGNET"
 
@@ -47,9 +51,13 @@ internal object IntentActions {
             onStatus?.invoke("WARN: AUDPLAYBOOKS NOT INSTALLED", true)
             return false
         }
+        if (forceCellular) {
+            AudPlayBooksHandoffStore.clearAck(context, rel.asin, rel.abbMagnetUri)
+        }
         val intent = Intent(ACTION_AUDPLAYBOOKS_AUTO_DOWNLOAD).apply {
             setPackage(AUDPLAYBOOKS_PACKAGE)
-            addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES)
+            component = ComponentName(AUDPLAYBOOKS_PACKAGE, AUDPLAYBOOKS_RECEIVER)
+            addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES or Intent.FLAG_RECEIVER_FOREGROUND)
             putExtra("magnet_uri", rel.abbMagnetUri)
             putExtra("title", cleanDisplayTitle(rel.title))
             putExtra("authors", rel.authors)
@@ -59,6 +67,7 @@ internal object IntentActions {
             putExtra("abb_mirror", AudibleApiClient.activeAbbMirrors().firstOrNull().orEmpty())
             putExtra("force_cellular", forceCellular)
         }
+        runCatching { context.contentResolver.notifyChange(MagnetOutboxProvider.CONTENT_URI, null) }
         return runCatching {
             context.sendBroadcast(intent)
             onStatus?.invoke("OK: SENT TO AUDPLAYBOOKS", false)
